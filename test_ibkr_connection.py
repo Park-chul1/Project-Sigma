@@ -1,4 +1,5 @@
 
+"""Manual IBKR connectivity check. The CLI accepts HOST and PORT."""
 import socket
 import sys
 
@@ -18,6 +19,10 @@ def test_ibkr_connection(host, port):
     except Exception as e:
         print(f"ERROR: {e}")
         return False
+
+# Keep the CLI and existing callers intact. Exercise this probe with a mock
+# socket in tests rather than letting pytest request host/port fixtures.
+test_ibkr_connection.__test__ = False
 
 if __name__ == "__main__":
     if len(sys.argv) != 3:

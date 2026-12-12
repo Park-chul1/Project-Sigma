@@ -24,6 +24,10 @@ Portfolio Construction
 Backtest / Diagnostics / Paper Execution
 ```
 
+## FX research
+
+[USD/KRW attribution](docs/krw_factors.md) reuses the QR solver for rolling time-series regressions. It compares Seoul equity flows on different dates and reconciles a hypothetical dollar position to daily spot P&L.
+
 ## Mathematical Framework
 
 For each trading date `t`, stock returns are modeled as

@@ -8,3 +8,6 @@ data/
 
 # Offline weekday diagnostics
 /reports/weekday/
+
+# Local KRW attribution reports
+/reports/krw/

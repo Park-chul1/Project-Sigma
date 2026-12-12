@@ -12,7 +12,10 @@ def _logret(close: pd.DataFrame) -> pd.DataFrame:
     return np.log(close).diff()
 
 
-def build_price_volume_factors(panel: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame]:
+def build_price_volume_factors(
+    panel: dict[str, pd.DataFrame], *, weekday_sessions: pd.DatetimeIndex | None = None
+) -> dict[str, pd.DataFrame]:
+    """The weekday research exposures require an explicit trading calendar."""
     close = panel["adj_close"]
     high = panel.get("high", close)
     low = panel.get("low", close)
@@ -41,4 +44,7 @@ def build_price_volume_factors(panel: dict[str, pd.DataFrame]) -> dict[str, pd.D
     f["amihud_20"] = lr.abs().rolling(20, min_periods=10).mean() / dollar.rolling(20, min_periods=10).mean()
     f["price_skew_63"] = lr.rolling(63, min_periods=30).skew()
     f["price_kurt_63"] = lr.rolling(63, min_periods=30).kurt()
+    if weekday_sessions is not None:
+        from .weekday import build_weekday_factors
+        f.update(build_weekday_factors(panel, weekday_sessions))
     return f

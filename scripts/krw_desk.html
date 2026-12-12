@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>USD/KRW · Daily attribution | Chul Park</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6f3;color:#162e38;font:15px/1.46 "Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}
+header,main,footer{width:min(1120px,94%);margin:auto}header{padding:26px 0 15px;border-bottom:2px solid #14343c}
+nav,.line,.controls,.metrics,section,.pair,.form{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+nav,.label,small,th,label{font-size:11px;font-weight:700;letter-spacing:.075em;text-transform:uppercase;color:#516771}
+nav{color:#006961}h1,h2,h3,p{margin:0}h1{font: normal 36px/1.18 Georgia,serif;margin:16px 0 5px;letter-spacing:-.8px}
+h2{font:normal 24px Georgia,serif;letter-spacing:-.4px}h3{font-size:15px;margin:15px 0 5px}
+p,.note,details,footer{font-size:13px;color:#4f6470}button,select,input{font:inherit;font-size:14px;color:#17313b;border:1px solid #b2c4c2;background:white;padding:8px 10px;border-radius:4px;max-width:100%}
+button,select,summary{cursor:pointer}button:hover{background:#dcece7}button:disabled{opacity:.45;cursor:default}button.key{background:#006c66;color:white;border-color:#006c66}
+.controls{margin:15px 0;gap:6px}.controls .pair{gap:6px}label{display:block;margin-bottom:4px}
+.metrics{padding:20px 24px;background:#15363f;color:#fff;align-items:flex-start}.metrics div{flex:1 0 150px}
+.metrics b{font:normal 28px Georgia,serif;display:block;white-space:nowrap;margin:5px 0}
+.metrics small,.metrics p{color:#c5dbdd}.metrics .flag{color:#ffcb8f}
+section{align-items:stretch;gap:14px;margin:14px 0}article{overflow-x:auto;background:white;border:1px solid #dde3e2;padding:20px 22px;flex:1;min-width:0}
+article.wide{flex:1.32}article>p{margin-top:7px}table{border-collapse:collapse;width:100%;margin-top:10px;font-size:14px}
+th,td{padding:7px 3px;text-align:right;border-bottom:1px solid #e2e7e6;white-space:nowrap}th:first-child,td:first-child{text-align:left}
+.total,.strong{font-weight:700;color:#00635c}.focus{background:#fdf3e6;color:#884011}.total td{border-top:1.5px solid #72908f}
+svg{display:block;width:100%;height:auto;margin:8px 0 0}svg text{font:12px Arial;fill:#536571}
+summary{font-weight:bold;color:#12645e}details{margin:15px 0 0}details p{margin:8px 0}a{color:#006b62}
+.form{gap:10px;margin:14px 0}.form div{flex:1;min-width:95px}input{width:100%}
+.emph{font-family:Georgia,serif;font-size:20px;color:#15363f}#msg{padding:9px 0;color:#91400e;font-weight:bold}
+#msg:empty{display:none}.note{margin:10px 0 0}footer{padding:0 0 35px}footer a{margin-right:8px}.muted{color:#5c747a}
+@media(max-width:880px){section{display:block}article{margin:12px 0}.controls{gap:10px}.metrics div{flex-basis:40%}}
+@media(max-width:550px){h1{font-size:29px}article{padding:14px 10px}.metrics{padding:16px}.metrics b{font-size:22px}th,small,label{font-size:10px;letter-spacing:.02em}th{white-space:normal}table,.metrics p{font-size:12px}.pair{gap:5px}button,select{font-size:12px;padding:8px 6px}h2{font-size:21px}nav{letter-spacing:.03em}}
+@media print{body{background:white;print-color-adjust:exact}.controls button,details{display:none}article{break-inside:avoid}main,header,footer{width:100%}}
+</style></head>
+<body><header><nav><span>Chul Park &nbsp; / &nbsp; Project Sigma</span><span id="asof"></span></nav>
+<h1>USD/KRW daily attribution · Six factors</h1><p>What moved with the won? Separate currency, rates, risk and equity effects, then check the residual and hedge exposure.</p></header>
+<main>
+<div class="controls"><div class="pair"><button id="prev" aria-label="Previous observation">←</button><select id="day" aria-label="New York observation date"></select><button id="next" aria-label="Next observation">→</button>
+<button id="example" class="key">3 Dec 2024</button><button id="last">Last date</button></div><div class="pair"><button id="back">Previous flag</button><button id="ahead">Next flag</button><button id="save">Export CSV ↓</button></div></div>
+<div class="metrics" aria-live="polite">
+<div><small>USD/KRW · NY noon</small><b id="spot"></b><p id="prior"></p></div>
+<div><small>Observed move</small><b id="move"></b><p id="moveBP"></p></div>
+<div><small>Fitted move</small><b id="fit"></b><p>126 prior matched dates</p></div>
+<div><small>Residual</small><b id="res"></b><p id="z"></p></div>
+<div><small>Spot P&amp;L · KRW mn</small><b id="pnl"></b><p id="receipt"></p></div>
+</div>
+<section><article class="wide">
+<h2>Spot P&amp;L breakdown</h2><p>Hypothetical long USD position. A rising USD/KRW increases its won value.</p>
+<table><thead><tr><th>Component</th><th>KRW per USD</th><th>Effect (bp)</th><th>KRW mn</th></tr></thead><tbody id="attr"></tbody></table>
+<p id="recon"></p>
+<details><summary>How to read the six factors</summary>
+<p>The dollar basket averages simple returns against EUR, GBP, CAD and CHF. Asia averages CNY, TWD and SGD after removing their exposure to that dollar basket. KRW is excluded from both. EUR and GBP quotes are inverted first.</p>
+<p>VIX log changes, changes in the US minus Korean three-year yield spread, and the return of 14 selected US chip names relative to the CRSP market basket use earlier dated observations. Both equity baskets use equal weights among eligible names. KOSPI foreign purchases refer to the Seoul session ending before New York noon, aggregated over the interval.</p>
+<p>Each fitted contribution equals the prior-window slope times the corresponding move. The intercept captures the remaining fitted drift. The model uses an intercept and rolling QR least squares. A contribution in won per dollar times the USD position gives the P&amp;L contribution. Rounding can affect the displayed sum.</p></details>
+</article><article>
+<h2>Residual review</h2><p>Last 60 evaluated observations through the selected date, where available. Orange bars cross the review threshold.</p>
+<div id="chart"></div><p id="comment" class="note"></p>
+<table><thead><tr><th>Prior sample</th><th>Fit (bp)</th><th>Residual z</th><th>Review</th></tr></thead><tbody id="sens"></tbody></table>
+</article></section>
+<section><article class="wide">
+<h2>What if the exporter hedged?</h2><p>Separate maturity scenario. A USD receivable is partly hedged by selling USD through a non-deliverable forward (NDF).</p>
+<div class="form">
+<div><label for="usd">Receipt · USD</label><input type="number" min="1" step="any" id="usd"></div>
+<div><label for="hedge">Hedge · %</label><input type="number" min="0" max="100" step="any" id="hedge"></div>
+<div><label for="strike">Strike · KRW</label><input type="number" min="0.01" step="any" id="strike"></div>
+</div>
+<div id="msg" role="alert"></div><div id="pay">
+<div class="line"><span class="muted">USD cash settlement at selected spot</span><span id="cash" class="emph"></span></div>
+<table><thead><tr><th>Fixing proxy</th><th>Cash (USD)</th><th>Unhedged¹</th><th>Hedged¹</th></tr></thead><tbody id="scenarios"></tbody></table>
+<p id="delta" class="note"></p></div>
+<p>¹ Proceeds in KRW millions. Assumes conversion at the same fixing. The strike is illustrative and stays fixed when the date changes. H.10 is a proxy only. Actual contracts specify their own fixing.</p>
+<details><summary>Settlement and scope</summary><p>For a short USD hedge with USD notional H, strike K and fixing F, net USD settlement is H × (K − F) / F. Total KRW proceeds equal (receipt + settlement) × F. A negative settlement is a payment. This maturity example excludes carry, fees and timing differences. It is separate from the daily spot P&amp;L above.</p></details>
+</article><article>
+<h2>Does the flow date matter?</h2><p id="sample"></p>
+<table><thead><tr><th>Period</th><th>FX only</th><th>No flow</th><th>Prior</th><th>Same</th></tr></thead><tbody id="year"></tbody></table>
+<p id="summary" class="note"></p>
+</article></section>
+</main>
+<footer><p id="coverage"></p><p>Fed H.10 rates are observed at New York noon and published weekly. This is a historical attribution using revised data. Equity flows are a proxy for market activity. They do not measure FX client orders. The US semiconductor basket was selected retrospectively. No trades or future returns are implied.</p>
+<p>Sources &nbsp; <a href="https://www.federalreserve.gov/releases/h10/hist/">Fed H.10</a>
+<a href="https://fred.stlouisfed.org/series/VIXCLS">VIX</a><a href="https://fred.stlouisfed.org/series/DGS3">US Treasury</a><a href="https://ecos.bok.or.kr/#/SearchStat">BOK 817Y002</a><a href="https://stock.naver.com/market/stock/kr/trend/trader">Npay · KRX KOSPI</a> CRSP via WRDS &nbsp; <a href="https://www.bis.org/publ/qtrpdf/r_qt1612c.pdf">BIS on NDFs</a><a href="https://en.yna.co.kr/view/AEN20241203014100320">3 Dec 2024 news</a></p></footer>
+<script>
+"use strict";
+const [keys,raw,s]=__DATA__;
+const byId=x=>document.getElementById(x), put=(id,t)=>byId(id).textContent=t;
+const obs=raw.map(r=>Object.fromEntries(keys.map((key,j)=>[key,r[j]])));
+const fmt=(x,k=2)=>Number(x).toLocaleString("en-US",{minimumFractionDigits:k,maximumFractionDigits:k});
+const sign=(x,k=2)=>(x>0?"+":x<0?"−":"")+fmt(Math.abs(x),k);
+const tr=(arr,cls="")=>'<tr class="'+cls+'">'+arr.map(v=>'<td>'+v+'</td>').join("")+'</tr>';
+const index=d=>obs.findIndex(r=>r.date===d);
+const day=byId("day"), ex=s.example;
+for(let i=obs.length-1;i>=0;i--)day.add(new Option(obs[i].date+(obs[i].flag?"  •  review":""),String(i)));
+day.value=index(s.example_date);byId("usd").value=ex.usd_receipt;byId("hedge").value=+(100*ex.short_usd/ex.usd_receipt).toFixed(8);byId("strike").value=ex.strike;
+put("asof","Historical replay  /  through "+s.last_input);
+put("coverage",fmt(obs.length,0)+" matched observations, "+obs[0].date+" to "+obs.at(-1).date+". Each fit excludes the current date. Flags compare residuals with their previous 60 observations (|z| ≥ 2).");
+put("sample","Same-day RMSE in basis points. Compare the two FX baskets, five factors without equity flow, and six with prior or same-date Seoul flow. All models use the same dates. Lower is better.");
+byId("year").innerHTML=s.years.map(a=>tr([a[0],...a.slice(1).map(k=>fmt(k))],a[0]==="All"?"total":"")).join("");
+put("summary",s.caption);
+let i=Number(day.value);
+function flagAt(dir){for(let j=i+dir;j>=0&&j<obs.length;j+=dir)if(obs[j].flag)return j;return -1}
+function jump(j){if(j>=0&&j<obs.length){day.value=j;i=j;render()}}
+byId("prev").onclick=()=>jump(i-1);byId("next").onclick=()=>jump(i+1);byId("last").onclick=()=>jump(obs.length-1);
+byId("example").hidden=index("2024-12-03")===-1;byId("example").onclick=()=>jump(index("2024-12-03"));byId("back").onclick=()=>jump(flagAt(-1));byId("ahead").onclick=()=>jump(flagAt(1));day.onchange=()=>jump(Number(day.value));
+for(const a of ["usd","hedge","strike"])byId(a).oninput=()=>render();
+function graph(){
+ const rows=obs.slice(Math.max(0,i-59),i+1),limit=Math.max(3,...rows.map(v=>Math.abs(v.z)))*1.08;
+ const f=z=>70-60*z/limit;
+ let body=[-2,0,2].map(v=>'<path d="M24 '+f(v)+' H416" stroke="#aababa" '+(v?'stroke-dasharray="4 3"':'')+'/><text x="0" y="'+(f(v)+4)+'">'+sign(v,0)+'</text>').join("");
+ rows.forEach((r,j)=>{let x=411-(rows.length-j-1)*6.5,y=f(r.z),c=r.flag?"#ba550d":"#117a73";
+ body+='<rect x="'+x+'" y="'+Math.min(y,70)+'" width="4.8" height="'+Math.max(.5,Math.abs(y-70))+'" fill="'+c+'"><title>'+r.date+' · '+sign(r.z)+'</title></rect>'});
+ byId("chart").innerHTML='<svg viewBox="0 0 425 156" role="img" aria-label="Standardized residuals"><title>Trailing residual z-scores</title>'+body+'<text x="24" y="152">'+rows[0].date+'</text><text text-anchor="end" x="416" y="152">'+rows.at(-1).date+'</text></svg>'
+}
+function render(){
+ const r=obs[i],n=byId("usd").valueAsNumber,h=byId("hedge").valueAsNumber/100,k=byId("strike").valueAsNumber;
+ const ok=n>0&&Number.isFinite(n)&&n<1e16,valid=ok&&h>=0&&h<=1&&k>0&&k<1e8;
+ byId("prev").disabled=i===0;byId("next").disabled=i===obs.length-1;byId("ahead").disabled=flagAt(1)<0;byId("back").disabled=flagAt(-1)<0;
+ const amount=bp=>ok?sign(bp*r.prior*n/1e10):"—";const diff=r.spot-r.prior;
+ put("spot",fmt(r.spot));put("prior",r.prior_date+" · "+fmt(r.prior));put("move",sign(diff));put("moveBP",sign(r.actual_bp)+" bp");put("fit",sign(r.fitted_bp*r.prior/1e4));put("res",sign(r.residual_bp*r.prior/1e4));put("z","z = "+sign(r.z)+(r.flag?"  /  Review":"  /  Within band"));byId("z").className=r.flag?"flag":"";
+ put("pnl",amount(r.actual_bp));put("receipt",ok?"Long USD "+fmt(n/1e6,2)+" mn":"Check receipt");
+ const factors=[["Dollar basket","dollar"],["Asia ex-dollar","asia"],["VIX","risk"],["3Y rate gap","rate_gap"],["US chips vs market","chips"],["KOSPI foreign flow","seoul_flow"],["Intercept","intercept"]];
+ let table=factors.map(([label,a])=>tr([label,sign(r[a+"_bp"]*r.prior/10000),sign(r[a+"_bp"]),amount(r[a+"_bp"])])).join("");
+ for(const [title,key,cls] of [["Model subtotal","fitted_bp","strong"],["Residual","residual_bp",r.flag?"focus":""],["Observed","actual_bp","total"]])
+ table+=tr([title,sign(r[key]*r.prior/10000),sign(r[key]),amount(r[key])],cls);
+ byId("attr").innerHTML=table;
+ const err=Math.abs(n*(diff-r.prior*(factors.reduce((v,[label,a])=>v+r[a+"_bp"],0)+r.residual_bp)/10000));
+ put("recon",ok?"Reconciliation gap before rounding is "+fmt(err,2)+" KRW. All effects use the same prior spot.":"Enter a positive receipt to calculate P&L.");
+ graph();put("comment",r.date==="2024-12-03"?"South Korea declared martial law during this observation interval. Confirm the timestamp and compare onshore and offshore quotes before assigning a cause.":r.flag?"Review quote timing, local headlines and liquidity. A large residual alone cannot identify the cause.":"The observation is inside the review band. The residual includes omitted factors and measurement noise.");
+ byId("sens").innerHTML=[63,126,252].map(w=>tr([w+" days",sign(r["fitted_"+w+"_bp"]),sign(r["z_"+w]),Math.abs(r["z_"+w])>=2?"Yes":"No"],w===126?"strong":"")).join("");
+ byId("pay").hidden=!valid;put("msg",valid?"":"Use a positive receipt below 10¹⁶, a hedge between 0 and 100%, and a positive strike below 10⁸.");
+ if(valid){const cash=f=>n*h*(k-f)/f;put("cash",sign(cash(r.spot),0)+" USD");
+ byId("scenarios").innerHTML=[-.01,0,.01].map(v=>{const f=r.spot*(1+v);return tr([fmt(f)+(v?" ("+sign(v*100,0)+"%)":""),sign(cash(f),0),fmt(n*f/1e6),fmt((n+cash(f))*f/1e6)],v?"":"strong")}).join("");
+ put("delta","A one-won rise in the fixing changes proceeds by KRW "+fmt(n*(1-h)/1e6,2)+"m after hedging, versus KRW "+fmt(n/1e6,2)+"m unhedged.")}
+}
+byId("save").onclick=()=>{const text=[keys,...raw].map(r=>r.join(",")).join("\n");const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([text],{type:"text/csv"}));a.download="krw_attribution.csv";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)};
+render();
+</script></body></html>

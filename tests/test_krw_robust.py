@@ -29,9 +29,17 @@ def test_current_target_excluded():
     data=pd.DataFrame(rng.normal(size=(203,len(keys))),columns=keys,index=pd.bdate_range('2022-01-03',periods=203))
     data['prior']=1300.
     data['spot']=data.prior*(1+data.KRW/1e4)
-    a,_=fits(data)
+    a, _, betas = fits(data, return_betas=True)
+    assert betas.index.equals(a.index) and betas.columns.equals(a.columns)
+    # Doubling the USD basket should halve all raw slopes, with no change in fitted moves.
+    scaled=data.copy()
+    scaled[['EUR','GBP','CAD','CHF']] *= 2
+    fitted, _, scaled_betas = fits(scaled, return_betas=True)
+    pd.testing.assert_frame_equal(fitted,a)
+    pd.testing.assert_frame_equal(scaled_betas * 2,betas)
     data.loc[data.index[-1],'KRW']+=50
     data.loc[data.index[-1],'spot']+=6.5
-    b,_=fits(data)
+    b, _, after = fits(data, return_betas=True)
+    pd.testing.assert_frame_equal(betas,after)
     pd.testing.assert_frame_equal(a,b)
     assert central_test(np.array([-3.,0.,3.]),reps=10)['tails']==2

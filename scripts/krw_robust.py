@@ -46,13 +46,15 @@ def kalman_batch(x, y, ratios):
     return b
 
 
-def fits(panel, window=126):
+def fits(panel, window=126, *, return_betas=False):
+    """Optionally return dollar-basket slopes in bp per bp after removing USD exposure from Asia."""
     data = inputs(panel)
     keys = models(data)['six_seoul']
     raw = data.dropna(subset=keys+['flow','KRW'])
     a = raw[keys].to_numpy(float)
     y = raw.KRW.to_numpy()
     rows = []
+    dollar_betas = []
     baseline_errors=[]
     good = np.ones(len(y),dtype=bool)
     ratios = [0.0001,0.001,0.01]
@@ -61,25 +63,33 @@ def fits(panel, window=126):
         hist = block[:-1]
         u = hist[:,0]-hist[:,0].mean()
         block[:,1] -= block[:,0]*(u@hist[:,1])/(u@u)
-        z = (block-hist.mean(axis=0))/hist.std(axis=0)
+        scales = hist.std(axis=0)
+        z = (block-hist.mean(axis=0))/scales
         x = np.column_stack([np.ones(window+1),z])
         past = y[i-window:i]
         train, today = x[:-1], x[-1]
-        row = {'OLS':today@np.linalg.lstsq(train,past,rcond=None)[0]}
+        coef = {'OLS':np.linalg.lstsq(train,past,rcond=None)[0]}
         # Censor only flags already observed before this regression.
         keep=good[i-window:i]
-        row['TrimOLS']=today@np.linalg.lstsq(train[keep],past[keep],rcond=None)[0]
-        residual=y[i]-row['OLS']
+        coef['TrimOLS']=np.linalg.lstsq(train[keep],past[keep],rcond=None)[0]
+        residual=y[i]-today@coef['OLS']
         if len(baseline_errors)>=60:
             recent=np.array(baseline_errors[-60:])
             good[i]=abs(residual-recent.mean())<3*recent.std(ddof=1)
         baseline_errors.append(residual)
         for nu in (3,5,10):
-            row[f'T{nu}'] = today@student(train,past,nu)
-        for q,v in zip(ratios, kalman_batch(train,past,ratios)@today):
-            row[f'K{q}'] = v
-        rows.append(row)
-    return pd.DataFrame(rows,index=raw.index[window:]), raw.KRW.iloc[window:]
+            coef[f'T{nu}'] = student(train,past,nu)
+        for q,v in zip(ratios, kalman_batch(train,past,ratios)):
+            coef[f'K{q}'] = v
+        rows.append({key: today @ b for key, b in coef.items()})
+        if return_betas:
+            # Column 0 is the intercept. The return series and USD basket are both in bp.
+            dollar_betas.append({key: b[1] / scales[0] for key, b in coef.items()})
+    dates = raw.index[window:]
+    result = pd.DataFrame(rows, index=dates), raw.KRW.iloc[window:]
+    if return_betas:
+        return (*result, pd.DataFrame(dollar_betas, index=dates))
+    return result
 
 
 def score(y, e):
@@ -152,24 +162,31 @@ def mean_interval(v):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--panel',type=Path,default=Path('../sigma-data/data/fx/derived/main-release'))
+    parser.add_argument('--reference', type=Path,
+                        default=Path('reports/krw/main-release/matched_six_seoul.csv'),
+                        help='Matched rolling QR output from run_krw.py')
     parser.add_argument('--out',type=Path,required=True)
     args=parser.parse_args()
     src=args.panel/'aligned.csv'
     assert hashlib.sha256(src.read_bytes()).hexdigest()==json.loads((args.panel/'manifest.json').read_text())['panel_sha256']
     panel = pd.read_csv(src,index_col='date',parse_dates=True).loc[:'2025']
     spot = pd.read_csv(args.panel/'normalized_fx.csv',index_col='date',parse_dates=True).DEXKOUS.dropna().loc[:'2025']
-    pred,y = fits(panel)
+    pred,y,betas = fits(panel, return_betas=True)
     err = pred.rsub(y,axis=0)
     z = zscores(err).loc['2021':]
     err = err.loc[z.index]
     y = y.loc[z.index]
-    ref = pd.read_csv('reports/krw/main-release/matched_six_seoul.csv',index_col='date',parse_dates=True)
+    ref = pd.read_csv(args.reference,index_col='date',parse_dates=True)
     assert ref.index.equals(y.index)
     np.testing.assert_allclose(ref.error_bp,err.OLS,atol=1e-8)
     np.testing.assert_allclose(ref.z,z.OLS,atol=1e-8)
+    betas = betas.loc[y.index]
+    np.testing.assert_allclose(ref.dollar_beta,betas.OLS,atol=1e-8)
     out=args.out
     out.mkdir(exist_ok=False,parents=True)
     z.join(err.add_prefix('error_')).join(y).to_csv(out/'errors.csv')
+    betas.to_csv(out/'dollar_betas.csv')
+    betas.groupby(betas.index.year).median().to_csv(out/'dollar_beta_medians.csv',index_label='year')
     result=central_test(z.OLS.to_numpy())
     print(result)
     (out/'normality.json').write_text(json.dumps(result,indent=2))

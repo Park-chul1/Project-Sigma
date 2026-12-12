@@ -422,6 +422,13 @@ pipeline_summary.json         # run metadata
 calendar-aware exposures and an offline comparison using stored forecasts.
 With no calendar argument, the price/volume factor set is unchanged.
 
+## Stock-specific residual scales
+
+[Residual scale research](docs/residual_scale.md) compares Gaussian and Student-t
+ridge with lagged per-stock error scales, a fixed security holdout and a
+chronological calibration split. It reads one-session factor arrays and writes
+a separate research directory. Default pipeline and trading settings stay unchanged.
+
 ## Daily Volatility Research
 
 An offline research extension reuses the WRDS price/fundamental factor builders

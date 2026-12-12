@@ -416,6 +416,12 @@ financials_ttm.parquet        # TTM financial fields
 pipeline_summary.json         # run metadata
 ```
 
+## Weekday effects
+
+[Weekday and first-held-gap research](docs/weekday_research.md) adds optional
+calendar-aware exposures and an offline comparison using stored forecasts.
+With no calendar argument, the price/volume factor set is unchanged.
+
 ## Daily Volatility Research
 
 An offline research extension reuses the WRDS price/fundamental factor builders

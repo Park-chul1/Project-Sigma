@@ -5,3 +5,6 @@ __pycache__/
 data/
 .env
 *.npy
+
+# Offline weekday diagnostics
+/reports/weekday/

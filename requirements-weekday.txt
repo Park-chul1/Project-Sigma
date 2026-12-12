@@ -1,0 +1,4 @@
+# Standalone runner for stored Compustat predictions.
+numpy>=1.24
+pandas>=2.0
+duckdb>=1.4,<2

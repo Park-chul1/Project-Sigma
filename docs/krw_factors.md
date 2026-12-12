@@ -4,7 +4,7 @@
 
 ## 결과
 
-2021년 1월 5일부터 2025년 12월 30일까지 같은 1,136일의 훈련·평가 일정을 맞췄다. 표의 단위는 USD/KRW 단순수익률의 bp다. 오차가 작을수록 당일 움직임을 더 잘 설명한다.
+2021년 1월 5일부터 2025년 12월 30일까지 같은 1,136일의 훈련·평가 일정을 맞췄다. 당일 서울 수급을 포함한 6요인 롤링 OLS의 설명력은 42.7%였다. 매일 직전 126개 관측으로 추정한 계수와 당일 요인을 사용했다. 표의 단위는 USD/KRW 단순수익률의 bp다. 오차가 작을수록 당일 움직임을 더 잘 설명한다.
 
 | 구성 | 전체 RMSE | 2025년 RMSE | 전체 MAE | 검토 대상 |
 | --- | ---: | ---: | ---: | ---: |
@@ -32,7 +32,7 @@
 
 ## 재현
 
-두 저장소를 같은 상위 폴더에 두고 sigma-data/research/fx/README.md의 입력을 준비한다. 기존에 생성된 파일은 보존한다. 아래는 상위 폴더에서 새 경로로 실행하는 예다.
+두 저장소를 같은 상위 폴더에 두고 [sigma-data의 FX 입력 가이드](https://github.com/Park-chul1/sigma-data/tree/research/krw-factors/research/fx)에 따라 입력을 준비한다. 기존에 생성된 파일은 보존한다. 아래는 상위 폴더에서 새 경로로 실행하는 예다.
 
 ```bash
 panel=sigma-data/data/fx/derived/krw-replay
@@ -50,11 +50,25 @@ python Project-Sigma/scripts/build_krw_desk.py --root "$reports" --panel "$panel
 
 ## 강건 회귀와 극단 손실 검증
 
-Project-Sigma 루트에서 아래 명령으로 재현한다. 기존 main-release의 matched_six_seoul.csv와 OLS 오차, 표준점수 및 날짜를 대조한다. 출력은 새 폴더를 지정한다.
+위와 같은 상위 폴더에서 아래 명령을 실행한다. 같은 입력에서 만든 QR 추정 결과와 OLS 오차, 표준점수, 달러 베타 및 날짜를 대조한다. 출력은 새 폴더를 지정한다.
 
 ```bash
-python scripts/krw_robust.py --out reports/krw/robust-replay
+python Project-Sigma/scripts/krw_robust.py --panel "$panel" \
+  --reference "$reports/main-release/matched_six_seoul.csv" --out "$reports/robust"
 ```
+
+### 달러 바스켓 민감도
+
+통화 바스켓 수익률과 USD/KRW 수익률은 모두 bp 단위다. 아시아 바스켓에서 달러 노출을 먼저 제거한 뒤 추정한 달러 계수를 각 훈련 구간의 달러 수익률 표준편차로 나눠 달러 바스켓이 1bp 움직일 때의 USD/KRW 변동폭(bp)으로 환산한다. `dollar_betas.csv`는 모형별 일별 계수, `dollar_beta_medians.csv`는 같은 관측일의 연도별 중앙값이다.
+
+| 연도 | 롤링 OLS | Student-t (자유도 3, 5, 10) | 칼만 필터 (Q/R 0.0001, 0.001, 0.01) |
+| --- | ---: | ---: | ---: |
+| 2024 | 0.449 | 0.432, 0.433, 0.433 | 0.484, 0.610, 0.726 |
+| 2025 | 0.946 | 0.891, 0.915, 0.935 | 0.954, 0.979, 1.004 |
+
+여섯 가지 대안에서도 달러 민감도 중앙값이 상승했다. 상승 폭은 모형에 따라 다르다. 추정 구간이 겹치므로 이 비교만으로 구조 변화의 통계적 유의성을 판단할 수 없다.
+
+### 나머지 출력
 
 - metrics.csv는 직전 126개 관측으로 매번 새로 적합한 회귀 결과다. T3·T5·T10은 자유도 3·5·10의 Student-t 오차를 가정한 회귀다. K는 관측오차 분산을 1로 놓고 표준화 계수와 절편에 적용한 상태 잡음 분산을 표시한다. 창마다 초기 공분산을 100000 I로 두고 오늘의 관측을 반영하기 전에 추정치를 계산한다. TrimOLS는 직전 126개 중 당시 이미 OLS 잔차가 3σ 이상이었던 행만 학습에서 제외한다. 전체 비교에서 극단 관측은 유지한다. 전체 구간 성적을 보고 선택한 설정은 탐색적 결과다.
 - normality.json은 서로 독립인 표준정규 난수에 같은 60개 직전 관측 표준화 및 절단 규칙을 적용한 모의실험 5,000회 결과다. 중심부는 −2.95부터 2.95까지 0.05 간격의 누적분포 최대 차이를 측정했다. 이 실험은 실제 잔차의 독립성, 정상성, 변동성 군집 또는 평균회귀를 입증하지 않는다.
@@ -63,10 +77,10 @@ python scripts/krw_robust.py --out reports/krw/robust-replay
 
 ## 잔차 반전 검증
 
-Project-Sigma에서 기존 robust_v2/errors.csv 및 OLS_weekly.csv를 사용해 아래처럼 실행한다.
+같은 상위 폴더에서 직전 단계가 생성한 `errors.csv`와 `OLS_weekly.csv`를 사용한다.
 
 ```bash
-python scripts/krw_reversal.py --folder reports/krw/robust_v2 --out reports/krw/reversal-new
+python Project-Sigma/scripts/krw_reversal.py --panel "$panel" --folder "$reports/robust" --out "$reports/reversal"
 ```
 
 - 환율 관측 달력을 유지한다. 잔차가 없는 날을 건너뛰어 며칠 뒤의 잔차를 다음 날로 세지 않는다. 총 1,136개 신호 중 바로 다음 잔차와 짝이 있는 날은 1,091개다. 1시차 상관은 −0.0934이며 오늘의 잔차로 다음 잔차를 회귀한 기울기는 −0.0935다. 일별 수익률의 반전으로 해석한다. 수준의 균형회귀나 공적분을 검정한 결과는 아니다.

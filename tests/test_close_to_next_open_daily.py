@@ -199,6 +199,38 @@ def test_dynamic_risk_controls_scale_down_on_high_var():
     assert np.abs(adjusted[3]).sum() < np.abs(weights[3]).sum()
 
 
+@pytest.mark.parametrize("holding_period_days", [1, 2])
+def test_risk_scale_ignores_pnl_not_realized_at_signal_time(holding_period_days):
+    # Row t exits at open t+1+H, so at close s only rows t <= s-1-H are known.
+    # Perturbing the H most recent rows before s must not change row s's scale.
+    H = holding_period_days
+    rng = np.random.default_rng(7)
+    T = 12
+    weights = np.tile(np.array([0.5, -0.5]), (T, 1))
+    realized = rng.normal(0.0, 0.02, size=(T, 2))
+    cfg = DailyBacktestConfig(
+        holding_period_days=H,
+        volatility_target_annual=0.10,
+        volatility_lookback_days=5,
+        max_daily_var=0.01,
+        var_lookback_days=5,
+        max_drawdown_limit=0.05,
+        drawdown_control_start=0.01,
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    base_adj, base_ctl = apply_dynamic_risk_controls(weights, realized, cfg)
+    s = 8
+    perturbed = realized.copy()
+    perturbed[s - H : s, 0] = -0.40  # large losses not yet realized at close s
+    perturbed[s - H : s, 1] = 0.40
+    adj, ctl = apply_dynamic_risk_controls(weights, perturbed, cfg)
+    np.testing.assert_allclose(ctl["risk_scale"].iloc[: s + 1], base_ctl["risk_scale"].iloc[: s + 1])
+    np.testing.assert_allclose(adj[: s + 1], base_adj[: s + 1])
+    # Once the perturbed rows are realized, they do affect the scale.
+    assert ctl["risk_scale"].iloc[s + 1] < base_ctl["risk_scale"].iloc[s + 1]
+
+
 def test_turnover_penalty_is_deducted_from_returns():
     weights = np.array([[0.5, -0.5], [0.0, 0.0]])
     realized = np.zeros_like(weights)

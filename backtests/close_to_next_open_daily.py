@@ -631,7 +631,7 @@ def apply_dynamic_risk_controls(
         if eligible is not None:
             target[~eligible[t]] = 0.0
         adjusted[t] = target
-        r = np.where(np.isfinite(realized[t]), realized[t], np.where(np.abs(target) > 1e-12, missing_held_return, 0.0))
+        r = np.where(np.isfinite(realized[t]), realized[t], np.where(target > 1e-12, missing_held_return, 0.0))
         gross_turnover = 0.5 * float(np.abs(target - prev).sum())
         cost_rate = (cfg.transaction_cost_bps + cfg.slippage_bps + cfg.turnover_penalty_bps) / 10_000.0
         day_ret = float(np.sum(target * r)) - _cost_notional_from_half_turnover(gross_turnover, cfg) * cost_rate if np.abs(target).sum() > 0 else 0.0
@@ -652,8 +652,10 @@ def apply_dynamic_risk_controls(
     return adjusted, pd.DataFrame(rows)
 
 
-# A held position whose evaluation-time return is missing is settled with the
-# same terminal haircut used for confirmed delistings (recover 50% of value).
+# A held position whose evaluation-time return is missing is settled
+# conservatively: longs take the same terminal haircut used for confirmed
+# delistings (recover 50% of value); shorts get no windfall (0% return),
+# because a missing quote is not a confirmed delisting.
 MISSING_HELD_RETURN = DELISTING_RECOVERY_FRACTION - 1.0
 
 
@@ -671,7 +673,8 @@ def apply_risk_layer(
     adjusted, controls = apply_dynamic_risk_controls(weights, realized, cfg, eligible=eligible, missing_held_return=MISSING_HELD_RETURN)
     held_missing = (np.abs(adjusted) > 1e-12) & ~np.isfinite(realized)
     realized_eval = np.array(realized, dtype=float, copy=True)
-    realized_eval[held_missing] = MISSING_HELD_RETURN
+    realized_eval[held_missing & (adjusted > 0)] = MISSING_HELD_RETURN
+    realized_eval[held_missing & (adjusted < 0)] = 0.0
     return adjusted, controls, realized_eval, held_missing
 
 
@@ -1002,7 +1005,7 @@ def run_close_to_next_open_backtest(cfg: DailyBacktestConfig) -> DailyBacktestRe
     weights, risk_controls, realized_eval, held_missing = apply_risk_layer(weights, realized, tradable, cfg, first_non_executable)
     if held_missing.any():
         sample = _format_missing_price_samples(held_missing, dates, tickers)
-        warnings.append(f"Held positions without an evaluation-time return were settled at the {DELISTING_RECOVERY_FRACTION:.0%} recovery haircut. count={int(held_missing.sum())}, sample={sample}")
+        warnings.append(f"Held positions without an evaluation-time return were settled conservatively (longs at the {DELISTING_RECOVERY_FRACTION:.0%} recovery haircut, shorts at 0%). count={int(held_missing.sum())}, sample={sample}")
     previous_weights = np.vstack([np.zeros((1, weights.shape[1])), weights[:-1]])
     returns, turnover, costs, turnover_penalty = portfolio_pnl(weights, realized_eval, cfg)
     equity = np.cumprod(1.0 + np.where(np.isfinite(returns), returns, 0.0))

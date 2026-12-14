@@ -436,6 +436,24 @@ def test_risk_layer_weights_do_not_depend_on_future_returns():
     assert np.isfinite(pnl[t])
 
 
+def test_missing_return_on_short_gives_no_windfall():
+    # A missing quote is not a confirmed delisting: longs take the haircut,
+    # shorts are settled at 0% so the backtest cannot profit from data gaps.
+    cfg = DailyBacktestConfig(transaction_cost_bps=0, slippage_bps=0)
+    weights = np.array([[0.5, -0.5], [0.5, -0.5], [0.0, 0.0]])
+    tradable = np.ones_like(weights, dtype=bool)
+    realized = np.array([[0.01, 0.01], [np.nan, np.nan], [np.nan, np.nan]])
+    adjusted, _, realized_eval, held_missing = apply_risk_layer(weights.copy(), realized, tradable, cfg, first_non_executable=2)
+    t = 1
+    if adjusted[t, 0] > 0:
+        assert held_missing[t, 0]
+        assert realized_eval[t, 0] == pytest.approx(MISSING_HELD_RETURN)
+    if adjusted[t, 1] < 0:
+        assert held_missing[t, 1]
+        assert realized_eval[t, 1] == pytest.approx(0.0)
+    assert (adjusted[t] != 0).any()
+
+
 def test_backtest_weights_unchanged_when_future_prices_are_perturbed(tmp_path):
     cfg = _cfg(tmp_path)
     cfg = cfg.__class__(**{**cfg.__dict__, "turnover_cap": 0.3})

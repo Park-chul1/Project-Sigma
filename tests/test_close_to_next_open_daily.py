@@ -9,7 +9,9 @@ import pytest
 from backtests.close_to_next_open_daily import (
     DailyBacktestConfig,
     REQUIRED_REPORT_FILES,
+    MISSING_HELD_RETURN,
     apply_dynamic_risk_controls,
+    apply_risk_layer,
     _rank_weights_one_day,
     compute_execution_returns,
     compute_alpha_and_contributions,
@@ -398,3 +400,54 @@ def test_zero_or_legacy_terminal_return_policy_cannot_be_enabled():
             DailyBacktestConfig(missing_price_policy=policy).validate()
     with pytest.raises(ValueError, match="mandatory"):
         DailyBacktestConfig(use_point_in_time_universe=False).validate()
+
+
+def test_risk_layer_weights_do_not_depend_on_future_returns():
+    # Turnover smoothing carries residual weight in names the signal layer exits;
+    # missing or perturbed future returns must not change weights at signal time.
+    cfg = DailyBacktestConfig(turnover_cap=0.25, transaction_cost_bps=0, slippage_bps=0, volatility_target_annual=0.10)
+    weights = np.array([
+        [0.5, -0.5, 0.0],
+        [0.0, -0.5, 0.5],
+        [0.0, -0.5, 0.5],
+        [0.0, -0.5, 0.5],
+        [0.0, 0.0, 0.0],
+    ])
+    tradable = np.ones_like(weights, dtype=bool)
+    realized = np.array([
+        [0.01, -0.02, 0.00],
+        [0.02, 0.01, -0.01],
+        [-0.01, 0.03, 0.02],
+        [0.00, -0.01, 0.01],
+        [np.nan, np.nan, np.nan],
+    ])
+    base, _, base_eval, base_missing = apply_risk_layer(weights.copy(), realized, tradable, cfg, first_non_executable=4)
+    assert abs(base[1, 0]) > 0  # name 0 is still held through smoothing
+    t = 1
+    perturbed = realized.copy()
+    perturbed[t:, 0] = np.nan  # name 0 later goes missing (e.g. delists)
+    perturbed[t:, 1] *= 25.0
+    adjusted, _, realized_eval, held_missing = apply_risk_layer(weights.copy(), perturbed, tradable, cfg, first_non_executable=4)
+    np.testing.assert_allclose(adjusted[: t + 1], base[: t + 1])
+    assert not base_missing.any()
+    assert held_missing[t, 0]
+    assert realized_eval[t, 0] == pytest.approx(MISSING_HELD_RETURN)
+    pnl, *_ = portfolio_pnl(adjusted, realized_eval, cfg)
+    assert np.isfinite(pnl[t])
+
+
+def test_backtest_weights_unchanged_when_future_prices_are_perturbed(tmp_path):
+    cfg = _cfg(tmp_path)
+    cfg = cfg.__class__(**{**cfg.__dict__, "turnover_cap": 0.3})
+    base = run_close_to_next_open_backtest(cfg).target_positions
+    bars = pd.read_parquet(cfg.daily_bars_path)
+    last = pd.to_datetime(bars["date"]).max()
+    future = pd.to_datetime(bars["date"]).eq(last) & bars["ticker"].isin(["T00", "T05", "T09"])
+    bars[["open", "close"]] = bars[["open", "close"]].astype(float)
+    bars.loc[future, ["open", "close"]] *= 1.4
+    bars.to_parquet(cfg.daily_bars_path, index=False)
+    perturbed = run_close_to_next_open_backtest(cfg).target_positions
+    cols = ["signal_date", "ticker", "target_weight"]
+    before = base.loc[pd.to_datetime(base["signal_date"]) < last, cols].reset_index(drop=True)
+    after = perturbed.loc[pd.to_datetime(perturbed["signal_date"]) < last, cols].reset_index(drop=True)
+    pd.testing.assert_frame_equal(before, after)

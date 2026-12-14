@@ -7,11 +7,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from live.broker import IBKRPaperBroker
+from live.broker import IBKRPaperBroker, Order
 from live.config import LiveConfig
 from factor_pipeline.universe import validate_wrds_source
 from live.execution import generate_orders
-from live.risk import apply_risk_checks
+from live.risk import apply_risk_checks, rejected_rows
+
+RISK_REJECTION_COLUMNS = ["ticker", "side", "quantity", "limit_price", "reference_price", "notional", "reduces_position", "ok", "reason"]
 
 
 @dataclass(frozen=True)
@@ -112,6 +114,26 @@ def _live_config(cfg: PaperSubmitConfig) -> LiveConfig:
     return base
 
 
+def add_fill_quality(results: pd.DataFrame, reference_prices: pd.Series) -> pd.DataFrame:
+    """Fill rate and realized slippage (bps, positive = cost) per order.
+
+    Columns stay NaN when the broker reported no fill (dry run, rejected,
+    or still working at the end of the submit wait).
+    """
+    out = results.copy()
+    for col in ["filled_quantity", "average_fill_price"]:
+        out[col] = pd.to_numeric(out[col], errors="coerce") if col in out else np.nan
+    out["reference_price"] = pd.to_numeric(out["ticker"].map(reference_prices), errors="coerce") if not out.empty else pd.Series(dtype=float)
+    quantity = pd.to_numeric(out["quantity"], errors="coerce")
+    limit = pd.to_numeric(out["limit_price"], errors="coerce")
+    sign = np.where(out["side"].astype(str).str.upper().eq("BUY"), 1.0, -1.0)
+    fill = out["average_fill_price"]
+    out["fill_rate"] = out["filled_quantity"] / quantity.where(quantity > 0)
+    out["realized_slippage_bps"] = sign * (fill / out["reference_price"] - 1.0) * 10_000.0
+    out["slippage_vs_limit_bps"] = sign * (fill / limit - 1.0) * 10_000.0
+    return out
+
+
 def submit_report_to_ibkr_paper(report_dir: str | Path, cfg: PaperSubmitConfig) -> pd.DataFrame:
     report_path = Path(report_dir)
     target_weights = load_target_weights(report_path, cfg)
@@ -131,7 +153,9 @@ def submit_report_to_ibkr_paper(report_dir: str | Path, cfg: PaperSubmitConfig) 
         target_weights = _apply_min_price_to_targets(target_weights, prices, cfg.min_price)
 
         orders = generate_orders(current_positions, target_weights, prices, equity, live_config)
-        safe_orders, risk_rows = apply_risk_checks(orders, live_config, equity, prices)
+        safe_orders, risk_rows = apply_risk_checks(orders, live_config, equity, prices, current_positions=current_positions)
+        rejections = rejected_rows(risk_rows)
+        pd.DataFrame(rejections, columns=RISK_REJECTION_COLUMNS).to_csv(report_path / "risk_rejections.csv", index=False)
         risk_by_key = {(r["ticker"], r["side"], int(r["quantity"])): r for r in risk_rows}
         if cfg.max_orders is not None:
             safe_orders = safe_orders[: cfg.max_orders]
@@ -161,6 +185,11 @@ def submit_report_to_ibkr_paper(report_dir: str | Path, cfg: PaperSubmitConfig) 
             row["risk_reason"] = risk.get("reason", "")
             return row
 
+        for risk in rejections:
+            rejected = base_row(Order(risk["ticker"], risk["side"], int(risk["quantity"]), float(risk["limit_price"]), cfg.dry_run))
+            rejected.update(order_status="risk_rejected", error=risk["reason"])
+            rows.append(rejected)
+
         if cfg.dry_run:
             rows.extend(base_row(order) for order in safe_orders)
         elif cfg.submit_mode == "burst" and hasattr(broker, "place_orders_burst"):
@@ -182,6 +211,7 @@ def submit_report_to_ibkr_paper(report_dir: str | Path, cfg: PaperSubmitConfig) 
                 row = base_row(order)
                 try:
                     row["order_id"] = broker.place_order(order)
+                    row.update(getattr(broker, "fills", {}).get(str(row["order_id"]), {}))
                 except Exception as exc:
                     row["order_status"] = "rejected"
                     row["error"] = f"{type(exc).__name__}: {exc}"
@@ -195,6 +225,7 @@ def submit_report_to_ibkr_paper(report_dir: str | Path, cfg: PaperSubmitConfig) 
     out = pd.DataFrame(rows)
     if out.empty:
         out = pd.DataFrame(columns=["ticker", "side", "quantity", "limit_price", "order_status", "order_id", "error"])
+    out = add_fill_quality(out, report_prices)
     out_path = report_path / "paper_order_results.csv"
     out.to_csv(out_path, index=False)
     return out

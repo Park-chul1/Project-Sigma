@@ -71,6 +71,14 @@ def make_broker(config: LiveConfig) -> BrokerClient:
     raise NotImplementedError("Real broker adapters are intentionally not enabled by default")
 
 
+def _fill_info(trade) -> dict:
+    # Fill state as last reported by IBKR; a DAY limit order may still be
+    # working, so this is a snapshot at the end of the submit wait.
+    filled = float(trade.orderStatus.filled or 0.0)
+    avg = float(trade.orderStatus.avgFillPrice or 0.0)
+    return {"filled_quantity": filled, "average_fill_price": avg if filled > 0 and avg > 0 else math.nan}
+
+
 class IBKRPaperBroker:
     def __init__(self, config: LiveConfig):
         if not config.PAPER_TRADING or config.ENABLE_REAL_TRADING:
@@ -79,6 +87,7 @@ class IBKRPaperBroker:
 
         self.config = config
         self.ib = IB()
+        self.fills: dict[str, dict] = {}
         self.ib.connect(config.IBKR_HOST, config.IBKR_PORT, clientId=config.IBKR_BROKER_CLIENT_ID, timeout=10)
 
     def _stock(self, ticker: str):
@@ -173,6 +182,7 @@ class IBKRPaperBroker:
             f"filled={trade.orderStatus.filled} remaining={trade.orderStatus.remaining}",
             flush=True,
         )
+        self.fills[str(trade.order.orderId)] = _fill_info(trade)
         if trade.orderStatus.status in {"Cancelled", "Inactive"}:
             last_log = trade.log[-1].message if trade.log else ""
             raise RuntimeError(f"IBKR paper order {trade.order.orderId} {order.ticker} status={trade.orderStatus.status}: {last_log}")
@@ -240,6 +250,7 @@ class IBKRPaperBroker:
             status = trade.orderStatus.status or "submitted"
             result["order_status"] = status
             result["order_id"] = str(trade.order.orderId)
+            result.update(_fill_info(trade))
             logging.info(
                 "IBKR paper burst id=%s ticker=%s side=%s qty=%s limit=%s status=%s filled=%s remaining=%s",
                 trade.order.orderId,

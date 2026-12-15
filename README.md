@@ -5,14 +5,14 @@ Project Sigma uses linear factor models to study US equities and USD/KRW. The eq
 | Study | What it measures | Start here |
 | --- | --- | --- |
 | [NASDAQ equities](#nasdaq-equity-model) | Cross-sectional factor returns, stock rankings and long/short portfolios | [Setup](#installation) · [Backtests](#example-run) · [Paper execution](#paper-execution) |
-| [USD/KRW](#fx-research) | Daily currency moves, factor contributions and unusually large residuals | [Residual distribution](#usdkrw-residual-distribution) · [FX research guide (한국어)](https://github.com/Park-chul1/Project-Sigma/blob/d5ed2dfab126e8e4b75499e6dd60195183f3bdb4/docs/krw_factors.md) |
+| [USD/KRW](#fx-research) | Daily currency moves, factor contributions and unusually large residuals | [Residual distribution](#usdkrw-residual-distribution) · [FX research guide (한국어)](docs/krw_factors.md) |
 | [Equity residuals](#stock-specific-residual-scales) | How stock-specific volatility and heavy tails affect regression estimates | [Gaussian and Student-t experiments](docs/residual_scale.md) |
 
 ## FX research
 
 **How much of a move in USD/KRW can other markets explain?** On 3 December 2024, USD/KRW rose by ₩21.70 per dollar. The six-factor model implied a fall of ₩2.88. The difference, **+₩24.58 per dollar**, was 5.55 standard deviations above the recent mean residual. A positive residual means the won was weaker than the model implied.
 
-The [rolling regression](https://github.com/Park-chul1/Project-Sigma/blob/d5ed2dfab126e8e4b75499e6dd60195183f3bdb4/factor_pipeline/krw.py) fits an intercept and slopes by ordinary least squares (OLS) using QR factorization on the **previous 126 matched observations**. It then applies those coefficients to the current factor readings. The target is the simple return between New York noon quotes, in basis points (bp). The residual is the observed return minus the fitted return.
+The [rolling regression](factor_pipeline/krw.py) fits an intercept and slopes by ordinary least squares (OLS) using QR factorization on the **previous 126 matched observations**. It then applies those coefficients to the current factor readings. The target is the simple return between New York noon quotes, in basis points (bp). The residual is the observed return minus the fitted return.
 
 ### Does the timing of Korean equity flows matter?
 
@@ -46,7 +46,7 @@ z = (errors - history.mean()) / history.std(ddof=1)
 
 **Twelve days accounted for 11.1% of total squared error.** The model flagged 60 days for review at `|z| ≥ 2`. Of those, 12 reached `|z| ≥ 3`, just 1.06% of the full sample. Scores ranged from −5.95 to +5.55.
 
-The [distribution test](https://github.com/Park-chul1/Project-Sigma/blob/d5ed2dfab126e8e4b75499e6dd60195183f3bdb4/scripts/krw_robust.py) repeats the same rolling standardization on 5,000 series of independent Gaussian errors. This accounts for the extra variation from estimating the mean and scale over short, overlapping windows.
+The [distribution test](scripts/krw_robust.py) repeats the same rolling standardization on 5,000 series of independent Gaussian errors. This accounts for the extra variation from estimating the mean and scale over short, overlapping windows.
 
 - **Center.** For `|z| < 3`, the largest gap between the empirical and truncated normal cumulative distributions on the test grid was 0.0248 (Monte Carlo p = 0.093).
 - **Tails.** The simulations averaged **4.84** days with `|z| ≥ 3`. Only 6 of 5,000 reached 12 or more (one-sided Monte Carlo p = 0.0014 with the plus-one correction).
@@ -55,12 +55,12 @@ The [distribution test](https://github.com/Park-chul1/Project-Sigma/blob/d5ed2df
 
 ### Reproducing the FX study
 
-The FX scripts live on [`research/krw-factors`](https://github.com/Park-chul1/Project-Sigma/tree/research/krw-factors). Use the [sigma-data input guide](https://github.com/Park-chul1/sigma-data/blob/f9a3a6120d48c10213065169fab6fbfd621685b3/research/fx/README.md) to prepare the H.10, FRED, ECOS, KOSPI flow and CRSP inputs, then follow the [matched regression and robustness steps](https://github.com/Park-chul1/Project-Sigma/blob/d5ed2dfab126e8e4b75499e6dd60195183f3bdb4/docs/krw_factors.md). The repositories omit the raw FX inputs.
+The equity and FX code share `main`. The FX scripts run independently of the equity pipeline and IBKR order workflow. Use the [sigma-data input guide](https://github.com/Park-chul1/sigma-data/blob/f9a3a6120d48c10213065169fab6fbfd621685b3/research/fx/README.md) to prepare the H.10, FRED, ECOS, KOSPI flow and CRSP inputs, then follow the [matched regression and robustness steps](docs/krw_factors.md). The repositories omit the raw FX inputs.
 
 <details>
 <summary>Run the analysis with a prepared six-factor panel</summary>
 
-From the root of the FX checkout, set `panel` to the directory containing `aligned.csv`, `manifest.json` and `normalized_fx.csv`. Choose a fresh output directory for each run.
+From the repository root, set `panel` to the directory containing `aligned.csv`, `manifest.json` and `normalized_fx.csv`. Choose a fresh output directory for each run.
 
 ```bash
 panel=../sigma-data/data/fx/derived/main-release
@@ -74,9 +74,9 @@ python scripts/krw_reversal.py --panel "$panel" \
 
 </details>
 
-- [`run_krw.py`](https://github.com/Park-chul1/Project-Sigma/blob/d5ed2dfab126e8e4b75499e6dd60195183f3bdb4/scripts/run_krw.py) writes `matched.csv` for the table and `matched_six_seoul.csv` for daily contributions and residuals.
-- [`krw_robust.py`](https://github.com/Park-chul1/Project-Sigma/blob/d5ed2dfab126e8e4b75499e6dd60195183f3bdb4/scripts/krw_robust.py) writes `normality.json`, `errors.csv` and `metrics.csv` and compares OLS, Student-t and Kalman estimates.
-- [`krw_reversal.py`](https://github.com/Park-chul1/Project-Sigma/blob/d5ed2dfab126e8e4b75499e6dd60195183f3bdb4/scripts/krw_reversal.py) checks consecutive observations and delayed entry. For 48 observations with `2 ≤ |z| < 3`, spot moved against the residual by an average of 30.49 bp by the next quote and 2.17 bp over the following interval. The first interval starts at the same quote used to calculate the signal.
+- [`run_krw.py`](scripts/run_krw.py) writes `matched.csv` for the table and `matched_six_seoul.csv` for daily contributions and residuals.
+- [`krw_robust.py`](scripts/krw_robust.py) writes `normality.json`, `errors.csv` and `metrics.csv` and compares OLS, Student-t and Kalman estimates.
+- [`krw_reversal.py`](scripts/krw_reversal.py) checks consecutive observations and delayed entry. For 48 observations with `2 ≤ |z| < 3`, spot moved against the residual by an average of 30.49 bp by the next quote and 2.17 bp over the following interval. The first interval starts at the same quote used to calculate the signal.
 
 ## NASDAQ equity model
 
@@ -289,13 +289,13 @@ See [experiment settings, timing, limitations and execution](docs/volatility_res
 
 ## Tests
 
-Run the equity tests from the repository root on `main`.
+Run the equity and FX tests from the repository root.
 
 ```bash
 python -m pytest -q tests
 ```
 
-The suite covers WRDS data handling, factor construction, preprocessing, ridge and Student-t estimation, signal timing, execution, reporting and paper-order checks. To run the FX tests, use the `research/krw-factors` checkout.
+The suite covers WRDS data handling, factor construction, preprocessing, ridge and Student-t estimation, signal timing, execution, reporting and paper-order checks. To run only the USD/KRW tests, use the following command.
 
 ```bash
 python -m pytest -q tests/test_krw*.py
@@ -305,9 +305,9 @@ python -m pytest -q tests/test_krw*.py
 
 | Directory on `main` | Contents |
 | --- | --- |
-| [factor_pipeline/](factor_pipeline/) | Data access, exposure construction, regression, residual scales, signals and research models |
+| [factor_pipeline/](factor_pipeline/) | Data access, exposure construction, regression, residual scales, signals and [USD/KRW attribution](factor_pipeline/krw.py) |
 | [factors/](factors/) | Kalman filter, regime classification and blending |
 | [backtests/](backtests/) · [configs/](configs/) | Execution simulation and configuration |
 | [live/](live/) | Paper execution, order planning and risk checks |
-| [scripts/](scripts/) · [tools/](tools/) | Pipeline entry points and validation utilities |
+| [scripts/](scripts/) · [tools/](tools/) | Pipeline entry points, the [USD/KRW dashboard builder](scripts/build_krw_desk.py) and validation utilities |
 | [docs/](docs/) · [reports/](reports/) · [tests/](tests/) | Research protocols, historical outputs and tests |

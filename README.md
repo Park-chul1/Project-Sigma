@@ -348,6 +348,7 @@ WRDS supplies daily research data. Broker account/order monitoring remains avail
 ### Changes: look-ahead fix and pre-trade risk checks
 
 - **Backtest look-ahead fix.** The risk layer in `backtests/close_to_next_open_daily.py` used to keep a position only if its next-period return existed (`tradable & isfinite(realized)`), so names that later went missing were dropped in advance. Eligibility now uses only the signal-time `tradable` mask. A held position with no return at evaluation time is settled at the existing 50% delisting recovery haircut, counted in the daily `missing_return_positions` column, and reported in a warning.
+- **Risk-control history lag.** `apply_dynamic_risk_controls` now sizes row t's volatility, VaR and drawdown scaling only from P&L rows already realized at close t (rows up to t-1-`holding_period_days`), because each row's return is not known until the open of t+1+H.
 - **Pre-trade risk checks** (`live/risk.py`, `apply_risk_checks`). Every order needs a positive quantity and price, and its limit must be within `LIMIT_PRICE_BAND` (default 5%) of the reference raw signal price. Orders that only shrink an existing position (with no sign flip) skip the remaining limits. Orders that add risk must also pass these checks:
   - the per-order notional limit (`MAX_POSITION_WEIGHT` × 1.1);
   - an optional daily notional cap (`MAX_DAILY_NOTIONAL_FRACTION`, off by default);

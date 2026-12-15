@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="432" viewBox="0 0 1200 432" role="img" aria-labelledby="title desc">
+  <title id="title">USD/KRW standardized residuals and the frequency of extreme days</title>
+  <desc id="desc">Left, a histogram of six-factor rolling OLS residuals in half-unit bins, with the average bin counts from 5,000 simulations of independent Gaussian errors. Right, the distribution of the number of days with absolute z at least three. The sample had 12 such days, compared with a simulation mean of 4.84. Six simulations had 12 or more.</desc>
+  <!-- Aggregate counts only. Project-Sigma d5ed2df, scripts/krw_robust.py, central_test, seed 1406. -->
+  <rect width="1200" height="432" rx="14" fill="white"/>
+  <g font-family="Arial, Liberation Sans, sans-serif">
+    <path d="M610 28 L610 405" fill="none" stroke="#D9E3EC" stroke-width="1.2"/>
+    <text x="32" y="43" font-size="26" font-weight="700" fill="#122C43" text-anchor="start">USD/KRW residuals</text>
+    <text x="32" y="73" font-size="18" font-weight="400" fill="#476176" text-anchor="start">Six-factor OLS  ·  1,136 observations  ·  2021–2025</text>
+    <text x="642" y="43" font-size="26" font-weight="700" fill="#122C43" text-anchor="start">Days with |z| ≥ 3</text>
+    <text x="642" y="73" font-size="18" font-weight="400" fill="#476176" text-anchor="start">5,000 Gaussian simulations  ·  1,136 observations each</text>
+    <rect x="78" y="143" width="123" height="202" fill="#FFF1E6"/>
+    <rect x="447" y="143" width="123" height="202" fill="#FFF1E6"/>
+    <text x="78" y="119" font-size="16" font-weight="700" fill="#476176" text-anchor="start">Days</text>
+    <rect x="182" y="106" width="15" height="13" fill="#197D86"/>
+    <text x="206" y="119" font-size="17" font-weight="400" fill="#122C43" text-anchor="start">Observed</text>
+    <path d="M313 112 L341 112" fill="none" stroke="#122C43" stroke-width="3"/>
+    <text x="351" y="119" font-size="17" font-weight="400" fill="#122C43" text-anchor="start">Simulation mean</text>
+    <text x="66" y="351" font-size="16" font-weight="400" fill="#476176" text-anchor="end">0</text>
+    <path d="M78 345 L570 345" fill="none" stroke="#D9E3EC" stroke-width="1.2"/>
+    <text x="66" y="300.5" font-size="16" font-weight="400" fill="#476176" text-anchor="end">60</text>
+    <path d="M78 294.5 L570 294.5" fill="none" stroke="#D9E3EC" stroke-width="1.2"/>
+    <text x="66" y="250" font-size="16" font-weight="400" fill="#476176" text-anchor="end">120</text>
+    <path d="M78 244 L570 244" fill="none" stroke="#D9E3EC" stroke-width="1.2"/>
+    <text x="66" y="199.5" font-size="16" font-weight="400" fill="#476176" text-anchor="end">180</text>
+    <path d="M78 193.5 L570 193.5" fill="none" stroke="#D9E3EC" stroke-width="1.2"/>
+    <text x="66" y="149" font-size="16" font-weight="400" fill="#476176" text-anchor="end">240</text>
+    <path d="M78 143 L570 143" fill="none" stroke="#D9E3EC" stroke-width="1.2"/>
+    <text x="78" y="373" font-size="17" font-weight="400" fill="#476176" text-anchor="middle">−6</text>
+    <text x="201" y="373" font-size="17" font-weight="700" fill="#B84919" text-anchor="middle">−3</text>
+    <path d="M201 143 L201 345" fill="none" stroke="#B84919" stroke-width="1.6" stroke-dasharray="5 4"/>
+    <text x="324" y="373" font-size="17" font-weight="400" fill="#476176" text-anchor="middle">0</text>
+    <text x="447" y="373" font-size="17" font-weight="700" fill="#B84919" text-anchor="middle">3</text>
+    <path d="M447 143 L447 345" fill="none" stroke="#B84919" stroke-width="1.6" stroke-dasharray="5 4"/>
+    <text x="570" y="373" font-size="17" font-weight="400" fill="#476176" text-anchor="middle">6</text>
+    <text x="324" y="409" font-size="18" font-weight="400" fill="#122C43" text-anchor="middle">Standardized residual (z)</text>
+    <rect x="79" y="344.158" width="18.5" height="0.842" fill="#B84919"/>
+    <rect x="140.5" y="344.158" width="18.5" height="0.842" fill="#B84919"/>
+    <rect x="161" y="341.633" width="18.5" height="3.367" fill="#B84919"/>
+    <rect x="181.5" y="342.475" width="18.5" height="2.525" fill="#B84919"/>
+    <rect x="202" y="340.792" width="18.5" height="4.208" fill="#197D86"/>
+    <rect x="222.5" y="326.483" width="18.5" height="18.517" fill="#197D86"/>
+    <rect x="243" y="304.6" width="18.5" height="40.4" fill="#197D86"/>
+    <rect x="263.5" y="268.408" width="18.5" height="76.592" fill="#197D86"/>
+    <rect x="284" y="208.65" width="18.5" height="136.35" fill="#197D86"/>
+    <rect x="304.5" y="152.258" width="18.5" height="192.742" fill="#197D86"/>
+    <rect x="325" y="156.467" width="18.5" height="188.533" fill="#197D86"/>
+    <rect x="345.5" y="207.808" width="18.5" height="137.192" fill="#197D86"/>
+    <rect x="366" y="254.942" width="18.5" height="90.058" fill="#197D86"/>
+    <rect x="386.5" y="301.233" width="18.5" height="43.767" fill="#197D86"/>
+    <rect x="407" y="332.375" width="18.5" height="12.625" fill="#197D86"/>
+    <rect x="427.5" y="339.95" width="18.5" height="5.05" fill="#197D86"/>
+    <rect x="448" y="343.317" width="18.5" height="1.683" fill="#B84919"/>
+    <rect x="550.5" y="344.158" width="18.5" height="0.842" fill="#B84919"/>
+    <polyline points="88.25,345 108.75,344.997 129.25,344.985 149.75,344.92 170.25,344.63 190.75,343.432 211.25,339.392 231.75,327.803 252.25,301.968 272.75,257.393 293.25,203.214 313.75,164.132 334.25,164.155 354.75,203.383 375.25,257.42 395.75,301.884 416.25,327.856 436.75,339.345 457.25,343.43 477.75,344.63 498.25,344.919 518.75,344.982 539.25,344.998 559.75,344.999" fill="none" stroke="#122C43" stroke-width="3" stroke-linejoin="round"/>
+    <text x="714" y="119" font-size="16" font-weight="700" fill="#476176" text-anchor="start">Simulations</text>
+    <text x="1162" y="119" font-size="17" font-weight="400" fill="#122C43" text-anchor="end">Mean of 4.84 days per simulation</text>
+    <rect x="1050" y="143" width="112" height="202" fill="#FFF1E6"/>
+    <text x="702" y="351" font-size="16" font-weight="400" fill="#476176" text-anchor="end">0</text>
+    <path d="M714 345 L1162 345" fill="none" stroke="#D9E3EC" stroke-width="1.2"/>
+    <text x="702" y="300.5" font-size="16" font-weight="400" fill="#476176" text-anchor="end">250</text>
+    <path d="M714 294.5 L1162 294.5" fill="none" stroke="#D9E3EC" stroke-width="1.2"/>
+    <text x="702" y="250" font-size="16" font-weight="400" fill="#476176" text-anchor="end">500</text>
+    <path d="M714 244 L1162 244" fill="none" stroke="#D9E3EC" stroke-width="1.2"/>
+    <text x="702" y="199.5" font-size="16" font-weight="400" fill="#476176" text-anchor="end">750</text>
+    <path d="M714 193.5 L1162 193.5" fill="none" stroke="#D9E3EC" stroke-width="1.2"/>
+    <text x="702" y="149" font-size="16" font-weight="400" fill="#476176" text-anchor="end">1,000</text>
+    <path d="M714 143 L1162 143" fill="none" stroke="#D9E3EC" stroke-width="1.2"/>
+    <rect x="716" y="340.96" width="24" height="4.04" fill="#6C8DA7"/>
+    <text x="728" y="373" font-size="17" font-weight="400" fill="#476176" text-anchor="middle">0</text>
+    <rect x="744" y="314.7" width="24" height="30.3" fill="#6C8DA7"/>
+    <rect x="772" y="257.332" width="24" height="87.668" fill="#6C8DA7"/>
+    <text x="784" y="373" font-size="17" font-weight="400" fill="#476176" text-anchor="middle">2</text>
+    <rect x="800" y="189.864" width="24" height="155.136" fill="#6C8DA7"/>
+    <rect x="828" y="155.726" width="24" height="189.274" fill="#6C8DA7"/>
+    <text x="840" y="373" font-size="17" font-weight="400" fill="#476176" text-anchor="middle">4</text>
+    <rect x="856" y="157.544" width="24" height="187.456" fill="#6C8DA7"/>
+    <rect x="884" y="195.924" width="24" height="149.076" fill="#6C8DA7"/>
+    <text x="896" y="373" font-size="17" font-weight="400" fill="#476176" text-anchor="middle">6</text>
+    <rect x="912" y="244.202" width="24" height="100.798" fill="#6C8DA7"/>
+    <rect x="940" y="286.42" width="24" height="58.58" fill="#6C8DA7"/>
+    <text x="952" y="373" font-size="17" font-weight="400" fill="#476176" text-anchor="middle">8</text>
+    <rect x="968" y="317.528" width="24" height="27.472" fill="#6C8DA7"/>
+    <rect x="996" y="332.072" width="24" height="12.928" fill="#6C8DA7"/>
+    <text x="1008" y="373" font-size="17" font-weight="400" fill="#476176" text-anchor="middle">10</text>
+    <rect x="1024" y="338.94" width="24" height="6.06" fill="#6C8DA7"/>
+    <rect x="1052" y="344.192" width="24" height="0.808" fill="#B84919"/>
+    <text x="1064" y="373" font-size="17" font-weight="700" fill="#B84919" text-anchor="middle">12</text>
+    <rect x="1108" y="344.798" width="24" height="0.202" fill="#B84919"/>
+    <text x="1120" y="373" font-size="17" font-weight="400" fill="#476176" text-anchor="middle">14</text>
+    <rect x="1136" y="344.798" width="24" height="0.202" fill="#B84919"/>
+    <text x="1148" y="373" font-size="17" font-weight="400" fill="#476176" text-anchor="middle">15</text>
+    <path d="M1064 246 L1064 345" fill="none" stroke="#B84919" stroke-width="2" stroke-dasharray="5 4"/>
+    <text x="1064" y="183" font-size="21" font-weight="700" fill="#B84919" text-anchor="middle">12 observed</text>
+    <text x="1064" y="212" font-size="17" font-weight="400" fill="#122C43" text-anchor="middle">6 simulations reached</text>
+    <text x="1064" y="234" font-size="17" font-weight="400" fill="#122C43" text-anchor="middle">12 days or more</text>
+    <text x="938" y="409" font-size="18" font-weight="400" fill="#122C43" text-anchor="middle">Extreme days per simulation</text>
+  </g>
+</svg>

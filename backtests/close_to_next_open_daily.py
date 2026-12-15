@@ -618,11 +618,16 @@ def apply_dynamic_risk_controls(
     adjusted = np.zeros_like(weights, dtype=float)
     rows: list[dict[str, float]] = []
     prev = np.zeros(weights.shape[1], dtype=float)
+    # Row t is signalled at close t, entered at open t+1 and exited at open
+    # t+1+H, so its P&L is only known from that open onwards. Row s (signal at
+    # close s) may therefore use rows t <= s-1-H: lag the history by H rows.
+    lag = cfg.holding_period_days
     history: list[float] = []
-    equity = 1.0
-    peak = 1.0
+    equity_path = [1.0]  # equity_path[k] = equity after the first k rows
+    peak_path = [1.0]
     for t in range(weights.shape[0]):
-        scales = _risk_scale_from_history(history, equity, peak, cfg)
+        known = max(0, t - lag)
+        scales = _risk_scale_from_history(history[:known], equity_path[known], peak_path[known], cfg)
         target = weights[t] * scales["risk_scale"]
         if cfg.turnover_cap is not None:
             turnover = 0.5 * float(np.abs(target - prev).sum())
@@ -636,8 +641,8 @@ def apply_dynamic_risk_controls(
         cost_rate = (cfg.transaction_cost_bps + cfg.slippage_bps + cfg.turnover_penalty_bps) / 10_000.0
         day_ret = float(np.sum(target * r)) - _cost_notional_from_half_turnover(gross_turnover, cfg) * cost_rate if np.abs(target).sum() > 0 else 0.0
         history.append(day_ret)
-        equity *= 1.0 + day_ret
-        peak = max(peak, equity)
+        equity_path.append(equity_path[-1] * (1.0 + day_ret))
+        peak_path.append(max(peak_path[-1], equity_path[-1]))
         rows.append({
             "row": float(t),
             "risk_scale": scales["risk_scale"],

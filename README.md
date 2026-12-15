@@ -153,7 +153,7 @@ The [daily configuration](configs/daily_factor_backtest.yaml) targets the top an
 The [execution backtest](backtests/close_to_next_open_daily.py) forms targets after close `t` and attempts entry at the next open. A one-session holding period normally runs from open `t+1` to open `t+2`. This differs from the close-to-close return used to estimate factors.
 
 - **Eligibility.** The risk layer uses the signal-date tradability mask. If a held return is still missing at evaluation, the fallback assigns −50% to a long and 0% to a short. The report records a warning and `missing_return_positions`. Confirmed terminations follow the separate [recovery rule](#data-note).
-- **Timing limitation.** At [revision e4fef47](https://github.com/Park-chul1/Project-Sigma/blob/e4fef47a2a89bd37020373691d43d47f41307135/backtests/close_to_next_open_daily.py#L611-L640), the volatility, VaR and drawdown controls update P&L history immediately. The next signal can therefore use a return whose exit price is still in the future. [PR #6](https://github.com/Park-chul1/Project-Sigma/pull/6) implements a holding-period lag on a separate branch.
+- **Risk-control timing.** For a holding period of `H` sessions, a position signaled at close `t` exits at open `t+1+H`. At close `s`, volatility, VaR and drawdown scaling use only P&L through row `s−1−H`. For example, with `H = 1`, Wednesday’s closing signal can use Monday’s trade result from Wednesday’s open. Tuesday’s trade is still open.
 - **Results.** Reports include daily and cumulative returns, Sharpe ratio, maximum drawdown, turnover, gross exposure, long and short counts, return coverage, estimated costs and slippage.
 
 ### Residual and Numerical Diagnostics

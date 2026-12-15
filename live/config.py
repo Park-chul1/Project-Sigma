@@ -18,6 +18,13 @@ class LiveConfig:
     MAX_GROSS_EXPOSURE: float = 1.0
     MAX_NET_EXPOSURE: float = 0.10
     MAX_TURNOVER_PER_REBALANCE: float = 0.10
+    # Hard pre-trade backstops in live/risk.py (fractions of equity). They are
+    # deliberately looser than the portfolio construction targets above so that
+    # share rounding never rejects a normal rebalance.
+    RISK_MAX_GROSS_EXPOSURE: float = 2.0
+    RISK_MAX_NET_EXPOSURE: float = 0.15
+    LIMIT_PRICE_BAND: float = 0.05
+    MAX_DAILY_NOTIONAL_FRACTION: float | None = None
     MIN_HOLDING_PERIOD_BARS: int = 4
     ALPHA_Z_THRESHOLD: float = 1.5
     COST_BPS: float = 1.0
@@ -67,6 +74,10 @@ class LiveConfig:
             raise ValueError("MAX_POSITION_WEIGHT must be positive")
         if self.MAX_GROSS_EXPOSURE <= 0:
             raise ValueError("MAX_GROSS_EXPOSURE must be positive")
+        if self.RISK_MAX_GROSS_EXPOSURE <= 0 or self.RISK_MAX_NET_EXPOSURE < 0 or self.LIMIT_PRICE_BAND <= 0:
+            raise ValueError("RISK_MAX_GROSS_EXPOSURE and LIMIT_PRICE_BAND must be positive; RISK_MAX_NET_EXPOSURE non-negative")
+        if self.MAX_DAILY_NOTIONAL_FRACTION is not None and self.MAX_DAILY_NOTIONAL_FRACTION <= 0:
+            raise ValueError("MAX_DAILY_NOTIONAL_FRACTION must be positive when set")
         if self.MAX_TURNOVER_PER_REBALANCE < 0:
             raise ValueError("MAX_TURNOVER_PER_REBALANCE cannot be negative")
         if self.COST_BPS < 0 or self.SLIPPAGE_BPS < 0 or self.MIN_NET_ALPHA_AFTER_COST_BPS < 0:

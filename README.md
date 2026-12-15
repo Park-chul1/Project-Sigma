@@ -345,6 +345,16 @@ Fill / exposure / execution monitoring
 
 WRDS supplies daily research data. Broker account/order monitoring remains available, but market-price downloads and intraday quote streams from other providers have been removed. IBKR remains the order-routing broker. Saved raw signal-date prices are used for sizing.
 
+### Changes: look-ahead fix and pre-trade risk checks
+
+- **Backtest look-ahead fix.** The risk layer in `backtests/close_to_next_open_daily.py` used to keep a position only if its next-period return existed (`tradable & isfinite(realized)`), so names that later went missing were dropped in advance. Eligibility now uses only the signal-time `tradable` mask. A held position with no return at evaluation time is settled at the existing 50% delisting recovery haircut, counted in the daily `missing_return_positions` column, and reported in a warning.
+- **Pre-trade risk checks** (`live/risk.py`, `apply_risk_checks`). Every order needs a positive quantity and price, and its limit must be within `LIMIT_PRICE_BAND` (default 5%) of the reference raw signal price. Orders that only shrink an existing position (with no sign flip) skip the remaining limits. Orders that add risk must also pass these checks:
+  - the per-order notional limit (`MAX_POSITION_WEIGHT` × 1.1);
+  - an optional daily notional cap (`MAX_DAILY_NOTIONAL_FRACTION`, off by default);
+  - post-trade exposure limits: gross ≤ `RISK_MAX_GROSS_EXPOSURE` (default 2.0× equity) and |net| ≤ `RISK_MAX_NET_EXPOSURE` (default 0.15× equity). These hard backstops are set looser than the construction targets `MAX_GROSS_EXPOSURE`/`MAX_NET_EXPOSURE`. If a limit would be breached, the largest orders that make it worse are rejected first.
+- The paper submitter writes rejected orders, with their reasons, to `risk_rejections.csv`. They also appear in `paper_order_results.csv` with `order_status=risk_rejected` and `risk_ok=False`.
+- **Fill quality.** IBKR fill quantity and average fill price are recorded as reported when the submit wait ends. `paper_order_results.csv` now includes `fill_rate`, `realized_slippage_bps` (against the raw signal price; positive means a cost) and `slippage_vs_limit_bps`. These fields stay empty for dry runs and unfilled orders. The planned `execution_quality.csv` still uses the fixed `slippage_bps` estimate.
+
 ## Installation
 
 ```bash

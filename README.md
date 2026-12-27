@@ -1,82 +1,11 @@
-# Project Sigma — Equity and FX Factor Models
+# Project Sigma — NASDAQ Equity Factor Models
 
-Project Sigma uses linear factor models to study US equities and USD/KRW. The equity model fits a cross-section of stocks each day. The FX model reuses the same regression code across a rolling window of dates for one currency pair. Both measure how much of a return the factors explain and how unusual the remaining error is.
+Project Sigma estimates daily factor returns across NASDAQ stocks using price, volume and fundamental data from WRDS Compustat. It forecasts factor returns, ranks stocks and backtests long/short portfolios with next-open execution. It also generates order plans for IBKR paper trading.
 
 | Study | What it measures | Start here |
 | --- | --- | --- |
 | [NASDAQ equities](#nasdaq-equity-model) | Cross-sectional factor returns, stock rankings and long/short portfolios | [Setup](#installation) · [Backtests](#example-run) · [Paper execution](#paper-execution) |
-| [USD/KRW](#fx-research) | Daily currency moves, factor contributions and unusually large residuals | [Residual distribution](#usdkrw-residual-distribution) · [FX research guide (한국어)](docs/krw_factors.md) |
 | [Equity residuals](#stock-specific-residual-scales) | How stock-specific volatility and heavy tails affect regression estimates | [Gaussian and Student-t experiments](docs/residual_scale.md) |
-
-## FX research
-
-**How much of a move in USD/KRW can other markets explain?** On 3 December 2024, USD/KRW rose by ₩21.70 per dollar. The six-factor model implied a fall of ₩2.88. The difference, **+₩24.58 per dollar**, was 5.55 standard deviations above the recent mean residual. A positive residual means the won was weaker than the model implied.
-
-The [rolling regression](factor_pipeline/krw.py) fits an intercept and slopes by ordinary least squares (OLS) using QR factorization on the **previous 126 matched observations**. It then applies those coefficients to the current factor readings. The target is the simple return between New York noon quotes, in basis points (bp). The residual is the observed return minus the fitted return.
-
-### Does the timing of Korean equity flows matter?
-
-All four specifications use the same training windows and **1,136 evaluation dates** from 5 January 2021 to 30 December 2025.
-
-- **Two currency factors.** The dollar basket averages EUR, GBP, CAD and CHF returns quoted in local currency per dollar. The Asia factor starts with the average of CNY, TWD and SGD returns, then removes the dollar exposure estimated over the training window. Both exclude KRW.
-- **Three additional factors.** The five-factor model adds the log change in VIX, the change in the three-year yield spread (US minus Korea) and a US semiconductor basket's excess return over the US market. All three use earlier closes. The study selected the semiconductor stocks retrospectively.
-- **Korean equity flow.** The sixth factor measures foreign net purchases of KOSPI equities. The two versions use flows through the prior Seoul session or through the same calendar day in Seoul.
-
-| Rolling OLS specification | RMSE (bp) | MAE (bp) | 2025 RMSE (bp) |
-| --- | ---: | ---: | ---: |
-| Dollar and Asia baskets | 45.60 | 34.27 | 39.69 |
-| Five factors | 43.67 | 33.23 | **39.53** |
-| Five factors + prior Seoul flow | 43.98 | 33.46 | 40.10 |
-| Five factors + same-day Seoul flow | **42.73** | **32.50** | 39.92 |
-
-Same-day flow reduced full-sample RMSE by **0.94 bp** relative to five factors, but increased it by **0.38 bp** in 2025. Across all 1,136 dates the same-day model had an R² of 42.7%. Differences use unrounded errors.
-
-**Interpretation.** The currency baskets use same-day moves, the Fed releases H.10 quotes weekly, and the study uses current data vintages. The results measure historical attribution. They do not measure next-day forecast accuracy.
-
-### USD/KRW residual distribution
-
-For the six-factor model with same-day flow, each z-score measures how far the current error falls from the mean of the previous 60 errors, in units of their sample standard deviation.
-
-```python
-history = errors.shift(1).rolling(60)
-z = (errors - history.mean()) / history.std(ddof=1)
-```
-
-![USD/KRW residual histogram and simulated tail counts. There were 12 days with an absolute z-score of at least 3, versus 4.84 on average under Gaussian errors.](docs/krw_residuals.svg)
-
-**Twelve days accounted for 11.1% of total squared error.** The model flagged 60 days for review at `|z| ≥ 2`. Of those, 12 reached `|z| ≥ 3`, just 1.06% of the full sample. Scores ranged from −5.95 to +5.55.
-
-The [distribution test](scripts/krw_robust.py) repeats the same rolling standardization on 5,000 series of independent Gaussian errors. This accounts for the extra variation from estimating the mean and scale over short, overlapping windows.
-
-- **Center.** For `|z| < 3`, the largest gap between the empirical and truncated normal cumulative distributions on the test grid was 0.0248 (Monte Carlo p = 0.093).
-- **Tails.** The simulations averaged **4.84** days with `|z| ≥ 3`. Only 6 of 5,000 reached 12 or more (one-sided Monte Carlo p = 0.0014 with the plus-one correction).
-
-**Did a heavier-tailed model help?** Student-t regression downweights extreme errors during fitting. With 10 degrees of freedom it yielded **42.71 bp** RMSE versus **42.73 bp** for OLS. The 95% paired block bootstrap interval for the difference spanned zero (−0.21 to +0.15 bp). The sample shows more extremes than this Gaussian benchmark predicts, with no clear improvement in RMSE from the Student-t fit.
-
-### Reproducing the FX study
-
-The equity and FX code share `main`. The FX scripts run independently of the equity pipeline and IBKR order workflow. Use the [sigma-data input guide](https://github.com/Park-chul1/sigma-data/blob/f9a3a6120d48c10213065169fab6fbfd621685b3/research/fx/README.md) to prepare the H.10, FRED, ECOS, KOSPI flow and CRSP inputs, then follow the [matched regression and robustness steps](docs/krw_factors.md). The repositories omit the raw FX inputs.
-
-<details>
-<summary>Run the analysis with a prepared six-factor panel</summary>
-
-From the repository root, set `panel` to the directory containing `aligned.csv`, `manifest.json` and `normalized_fx.csv`. Choose a fresh output directory for each run.
-
-```bash
-panel=../sigma-data/data/fx/derived/main-release
-out=data/research/krw-replay
-python scripts/run_krw.py --panel "$panel" --out "$out/ols"
-python scripts/krw_robust.py --panel "$panel" \
-  --reference "$out/ols/matched_six_seoul.csv" --out "$out/robust"
-python scripts/krw_reversal.py --panel "$panel" \
-  --folder "$out/robust" --out "$out/reversal"
-```
-
-</details>
-
-- [`run_krw.py`](scripts/run_krw.py) writes `matched.csv` for the table and `matched_six_seoul.csv` for daily contributions and residuals.
-- [`krw_robust.py`](scripts/krw_robust.py) writes `normality.json`, `errors.csv` and `metrics.csv` and compares OLS, Student-t and Kalman estimates.
-- [`krw_reversal.py`](scripts/krw_reversal.py) checks consecutive observations and delayed entry. For 48 observations with `2 ≤ |z| < 3`, spot moved against the residual by an average of 30.49 bp by the next quote and 2.17 bp over the following interval. The first interval starts at the same quote used to calculate the signal.
 
 ## NASDAQ equity model
 
@@ -158,7 +87,7 @@ The [execution backtest](backtests/close_to_next_open_daily.py) forms targets af
 
 ### Residual and Numerical Diagnostics
 
-The daily report computes `r[t] − X[t] @ f[t]` and standardizes those residuals across stocks on the same date. The heatmap and outlier list identify returns the factor model explains poorly. The [FX chart](#usdkrw-residual-distribution) compares one currency pair with its preceding 60 observations.
+The daily report computes `r[t] − X[t] @ f[t]` and standardizes those residuals across stocks on the same date. The heatmap and outlier list identify returns the factor model explains poorly.
 
 #### Stock-specific residual scales
 
@@ -187,7 +116,7 @@ An inactivation date can lag the final quote. Unresolved quote gaps before that 
 
 ## Paper Execution
 
-The IBKR paper workflow saves an equity order plan after the close, sizes orders using raw signal-date prices and submits the plan the next session. The FX study produces research reports only.
+The IBKR paper workflow saves an equity order plan after the close, sizes orders using raw signal-date prices and submits the plan the next session.
 
 ### Pre-trade risk checks and fill quality
 
@@ -198,8 +127,6 @@ The IBKR paper workflow saves an equity order plan after the close, sizes orders
 - IBKR reports fill quantity and average price at the end of the submit wait. `paper_order_results.csv` includes `fill_rate`, `realized_slippage_bps` against the signal price (positive means a cost) and `slippage_vs_limit_bps`. Dry runs and unfilled orders have no realized slippage. The planned `execution_quality.csv` uses the fixed slippage estimate.
 
 ## Installation
-
-These steps build the equity pipeline on `main`. The [FX study](#reproducing-the-fx-study) has separate data requirements.
 
 ```bash
 python3.12 -m venv .venv
@@ -289,25 +216,21 @@ See [experiment settings, timing, limitations and execution](docs/volatility_res
 
 ## Tests
 
-Run the equity and FX tests from the repository root.
+Run the test suite from the repository root.
 
 ```bash
 python -m pytest -q tests
 ```
 
-The suite covers WRDS data handling, factor construction, preprocessing, ridge and Student-t estimation, signal timing, execution, reporting and paper-order checks. To run only the USD/KRW tests, use the following command.
-
-```bash
-python -m pytest -q tests/test_krw*.py
-```
+The suite covers WRDS data handling, factor construction, preprocessing, ridge and Student-t estimation, signal timing, execution, reporting and paper-order checks.
 
 ## Project Structure
 
 | Directory on `main` | Contents |
 | --- | --- |
-| [factor_pipeline/](factor_pipeline/) | Data access, exposure construction, regression, residual scales, signals and [USD/KRW attribution](factor_pipeline/krw.py) |
+| [factor_pipeline/](factor_pipeline/) | Data access, exposure construction, regression, residual scales and signals |
 | [factors/](factors/) | Kalman filter, regime classification and blending |
 | [backtests/](backtests/) · [configs/](configs/) | Execution simulation and configuration |
 | [live/](live/) | Paper execution, order planning and risk checks |
-| [scripts/](scripts/) · [tools/](tools/) | Pipeline entry points, the [USD/KRW dashboard builder](scripts/build_krw_desk.py) and validation utilities |
+| [scripts/](scripts/) · [tools/](tools/) | Pipeline entry points and validation utilities |
 | [docs/](docs/) · [reports/](reports/) · [tests/](tests/) | Research protocols, historical outputs and tests |

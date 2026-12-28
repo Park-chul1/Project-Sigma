@@ -39,8 +39,8 @@ def _write_fixture(tmp_path):
     np.save(input_dir / "r.npy", r)
     np.save(input_dir / "tradable_mask.npy", tradable)
     pd.DataFrame({"date": dates}).to_csv(input_dir / "dates.csv", index=False)
-    pd.DataFrame({"ticker": tickers, "source": "compustat_wrds", "list_date": dates[0], "delisted_utc": pd.NaT}).to_csv(input_dir / "tickers.csv", index=False)
-    pd.DataFrame({"ticker": tickers, "from_date": dates[0], "thru_date": pd.NaT, "source": "compustat_wrds"}).to_parquet(input_dir / "nasdaq_membership.parquet", index=False)
+    pd.DataFrame({"ticker": tickers, "source": "crsp_wrds", "list_date": dates[0], "delisted_utc": pd.NaT}).to_csv(input_dir / "tickers.csv", index=False)
+    pd.DataFrame({"ticker": tickers, "from_date": dates[0], "thru_date": pd.NaT, "source": "crsp_wrds"}).to_parquet(input_dir / "nasdaq_membership.parquet", index=False)
     pd.DataFrame({"factor": factors}).to_csv(input_dir / "factor_names.csv", index=False)
 
     rows = []
@@ -54,7 +54,7 @@ def _write_fixture(tmp_path):
                 "close": price + 0.5,
                 "volume": 1_000_000 + i,
                 "market_cap": (abs(i - 4.5) + 1) * 1_000_000_000,
-                "source": "compustat_wrds",
+                "source": "crsp_wrds",
             })
     bars_path = tmp_path / "bars.parquet"
     pd.DataFrame(rows).to_parquet(bars_path, index=False)
@@ -308,7 +308,7 @@ def test_legacy_source_and_missing_cap_are_rejected(tmp_path):
         run_close_to_next_open_backtest(cfg)
     bars["source"] = "legacy"
     bars.to_parquet(cfg.daily_bars_path, index=False)
-    with pytest.raises(ValueError, match="Compustat/WRDS"):
+    with pytest.raises(ValueError, match="CRSP/WRDS"):
         run_close_to_next_open_backtest(cfg)
 
 
@@ -332,26 +332,28 @@ def test_membership_and_cap_exclusions_override_turnover_in_both_layers(tmp_path
 
 def _delisting_fixture():
     dates = pd.bdate_range("2024-01-02", periods=5)
-    # Recovery is based on the latest 80 close, not the 100 entry or stale 999.
+    # A $100 terminal distribution is independently specified by an 80 final close and 25% delret.
     panels = {
         "open": pd.DataFrame({"A": [90.0, 100.0, 110.0, 999.0, 999.0]}, index=dates),
         "close": pd.DataFrame({"A": [95.0, 120.0, 80.0, 999.0, 999.0]}, index=dates),
     }
-    meta = pd.DataFrame({"ticker": ["A"], "delisted_utc": [dates[3]]})
+    meta = pd.DataFrame({"ticker": ["A"], "delisted_utc": [dates[3]], "delistingdt": [dates[2]], "delret": [0.25]})
     return dates, panels, meta
 
 
-@pytest.mark.parametrize("weight,expected_pnl", [(1.0, -0.6), (-1.0, 0.6)])
-def test_confirmed_delisting_recovers_half_last_price_for_long_and_short(weight, expected_pnl):
+@pytest.mark.parametrize("weight,expected_pnl", [(1.0, 0.0), (-1.0, 0.0)])
+@pytest.mark.parametrize("simulation_mode,missing_price_policy", [("strict", "fail"), ("idealized", "zero_return")])
+def test_confirmed_terminal_distribution_value_for_long_and_short(weight, expected_pnl, simulation_mode, missing_price_policy):
     dates, panels, meta = _delisting_fixture()
     weights = np.zeros((len(dates), 1))
     weights[0, 0] = weight
-    cfg = DailyBacktestConfig(holding_period_days=2, transaction_cost_bps=0, slippage_bps=0, max_abs_return=0.1)
+    cfg = DailyBacktestConfig(holding_period_days=2, transaction_cost_bps=0, slippage_bps=0, max_abs_return=0.1, simulation_mode=simulation_mode, missing_price_policy=missing_price_policy)
     realized, prices, warnings = compute_execution_returns(weights, dates, panels, None, cfg, ticker_metadata=meta)
-    assert realized[0, 0] == pytest.approx(-0.6)
-    assert prices.iloc[0]["exit_price"] == pytest.approx(40.0)
+    assert realized[0, 0] == pytest.approx(0.0)
+    assert prices.iloc[0]["exit_price"] == pytest.approx(100.0)
     assert prices.iloc[0]["exit_date"] == dates[3]
-    assert any("50%" in warning for warning in warnings)
+    assert any("CRSP delret" in warning for warning in warnings)
+    assert not prices["assumed_zero_exit_return"].any()
     pnl, *_ = portfolio_pnl(weights, realized, cfg)
     assert pnl[0] == pytest.approx(expected_pnl)
 
@@ -367,20 +369,48 @@ def test_delisting_on_entry_prevents_purchase_even_with_stale_quote():
     assert np.isnan(prices.iloc[0]["execution_price"])
 
 
-def test_delisting_uses_adjusted_price_basis_and_falls_back_to_last_valid_quote():
+def test_delisting_uses_adjusted_price_basis_for_terminal_distribution():
     dates, panels, meta = _delisting_fixture()
-    # No closing quote on the final trading day: its open is the last price.
-    panels["open"].iloc[2, 0] = 70.0
-    panels["close"].iloc[2, 0] = np.nan
     panels["raw_open"] = panels["open"] * 2.0
     panels["raw_close"] = panels["close"] * 2.0
-    panels["raw_open"].iloc[1, 0] = 1000.0  # Split basis differs at entry.
+    panels["raw_open"].iloc[1, 0] = 1000.0  # Raw split basis differs at entry.
     weights = np.zeros((len(dates), 1))
     weights[0, 0] = 1.0
     realized, prices, _ = compute_execution_returns(weights, dates, panels, None, DailyBacktestConfig(holding_period_days=2), ticker_metadata=meta)
-    assert realized[0, 0] == pytest.approx(35.0 / 100.0 - 1.0)
+    assert realized[0, 0] == pytest.approx(0.0)
     assert prices.iloc[0]["execution_price"] == 1000.0
-    assert prices.iloc[0]["exit_price"] == 70.0
+    assert prices.iloc[0]["exit_price"] == 200.0
+    assert prices.iloc[0]["adjusted_exit_price"] == 100.0
+
+
+@pytest.mark.parametrize("missing", ["delret", "close", "date"])
+def test_unresolved_terminal_values_fail_instead_of_using_ordinary_zero_placeholder(missing):
+    dates, panels, meta = _delisting_fixture()
+    if missing == "delret":
+        meta["delret"] = np.nan
+    elif missing == "close":
+        panels["close"].iloc[2, 0] = np.nan  # An open or older close is NOT the delret basis.
+    else:
+        meta["delistingdt"] = dates[1]
+    weights = np.zeros((len(dates), 1)); weights[0, 0] = 1.0
+    cfg = DailyBacktestConfig(holding_period_days=2, simulation_mode="idealized", missing_price_policy="zero_return", transaction_cost_bps=0, slippage_bps=0)
+    with pytest.raises(RuntimeError, match="unresolved confirmed delisting"):
+        compute_execution_returns(weights, dates, panels, None, cfg, ticker_metadata=meta)
+
+
+@pytest.mark.parametrize("delret,expected", [(-1.0, -1.0), (0.0, -0.2), (1.0, 0.6)])
+@pytest.mark.parametrize("weight", [1.0, -1.0])
+def test_terminal_value_economic_examples_include_total_loss_and_non_cash_value(delret, expected, weight):
+    dates, panels, meta = _delisting_fixture()
+    meta["delret"] = delret
+    # Examples: bankruptcy = $0; $80 cash takeout = $80; two $80 successor
+    # shares = $160. Independent payout expectations against the $100 entry.
+    weights = np.zeros((len(dates), 1)); weights[0, 0] = weight
+    cfg = DailyBacktestConfig(holding_period_days=2, transaction_cost_bps=0, slippage_bps=0)
+    realized, _, _ = compute_execution_returns(weights, dates, panels, None, cfg, ticker_metadata=meta)
+    pnl, *_ = portfolio_pnl(weights, realized, cfg)
+    assert realized[0, 0] == pytest.approx(expected)
+    assert pnl[0] == pytest.approx(weight * expected)
 
 
 def test_an_ordinary_quote_gap_is_not_a_delisting():
@@ -398,3 +428,102 @@ def test_zero_or_legacy_terminal_return_policy_cannot_be_enabled():
             DailyBacktestConfig(missing_price_policy=policy).validate()
     with pytest.raises(ValueError, match="mandatory"):
         DailyBacktestConfig(use_point_in_time_universe=False).validate()
+
+
+def _idealized_execution_fixture():
+    dates = pd.bdate_range("2024-01-02", periods=4)
+    opens = pd.DataFrame({"A": [9.0, 10.0, np.nan, 12.0], "B": [19.0, 20.0, 22.0, 23.0]}, index=dates)
+    panels = {"open": opens, "close": opens.fillna(11.0) + 0.5}
+    weights = np.zeros((len(dates), 2))
+    weights[0] = [0.4, -0.3]
+    cfg = DailyBacktestConfig(
+        simulation_mode="idealized", missing_price_policy="zero_return",
+        missing_execution_policy="drop", transaction_cost_bps=0.0,
+        slippage_bps=0.0, turnover_penalty_bps=0.0,
+    )
+    return dates, panels, weights, cfg
+
+
+def test_idealized_missing_exit_retains_weights_and_does_not_fabricate_quotes():
+    dates, panels, weights, cfg = _idealized_execution_fixture()
+    original_weights = weights.copy()
+    realized, prices, warnings = compute_execution_returns(weights, dates, panels, None, cfg)
+    np.testing.assert_array_equal(weights, original_weights)
+    assert realized[0, 0] == 0.0
+    assert realized[0, 1] == pytest.approx(0.1)
+    missing = prices.iloc[0]
+    assert missing["assumed_zero_exit_return"]
+    assert pd.isna(missing["exit_price"])
+    assert pd.isna(missing["adjusted_exit_price"])
+    assert missing["execution_price"] == 10.0
+    assert not prices.iloc[1]["assumed_zero_exit_return"]
+    assert sum("IDEALIZED RESEARCH" in warning for warning in warnings) == 1
+    pnl, _, costs, penalties = portfolio_pnl(weights, realized, cfg)
+    assert pnl[0] == pytest.approx(-0.03)
+    assert not costs.any() and not penalties.any()
+
+
+def test_idealized_missing_entry_remains_unfilled_without_reallocation():
+    dates, panels, weights, cfg = _idealized_execution_fixture()
+    panels["open"].iloc[1, 0] = np.nan
+    realized, prices, warnings = compute_execution_returns(weights, dates, panels, None, cfg)
+    assert weights[0, 0] == 0.0
+    assert weights[0, 1] == -0.3
+    assert np.isnan(realized[0, 0])
+    assert not prices["assumed_zero_exit_return"].any()
+    assert any("unfilled" in warning for warning in warnings)
+
+
+@pytest.mark.parametrize("adjusted_gap,raw_exit_gap", [("entry", True), ("entry", False), ("exit", False)])
+def test_idealized_does_not_hide_missing_adjusted_prices(adjusted_gap, raw_exit_gap):
+    dates, panels, weights, cfg = _idealized_execution_fixture()
+    if not raw_exit_gap:
+        panels["open"].iloc[2, 0] = 11.0
+    adjusted = {key: value.copy() for key, value in panels.items()}
+    adjusted["open"].iloc[1 if adjusted_gap == "entry" else 2, 0] = np.nan
+    with pytest.raises(RuntimeError, match="Adjusted return"):
+        compute_execution_returns(weights, dates, panels, None, cfg, return_panels=adjusted)
+
+
+def test_zero_return_requires_idealized_mode_even_when_execution_called_directly():
+    dates, panels, weights, _ = _idealized_execution_fixture()
+    cfg = DailyBacktestConfig(missing_price_policy="zero_return", transaction_cost_bps=0.0, slippage_bps=0.0)
+    with pytest.raises(ValueError, match="requires simulation_mode=idealized"):
+        compute_execution_returns(weights, dates, panels, None, cfg)
+
+
+@pytest.mark.parametrize("cost", ["transaction_cost_bps", "slippage_bps", "turnover_penalty_bps"])
+def test_idealized_mode_rejects_nonzero_costs(cost):
+    _, _, _, cfg = _idealized_execution_fixture()
+    invalid = cfg.__class__(**{**cfg.__dict__, cost: 1.0})
+    with pytest.raises(ValueError, match="requires zero"):
+        invalid.validate()
+
+
+def test_idealized_assumptions_are_reported_with_retained_exposure(tmp_path):
+    cfg = _cfg(tmp_path)
+    cfg = cfg.__class__(**{**cfg.__dict__, "simulation_mode": "idealized", "missing_price_policy": "zero_return", "missing_execution_policy": "drop"})
+    membership_path = cfg.input_dir / "nasdaq_membership.parquet"
+    membership = pd.read_parquet(membership_path)
+    membership.loc[membership["ticker"].eq("T09"), "thru_date"] = pd.Timestamp("2024-01-04")
+    membership.to_parquet(membership_path, index=False)
+    baseline = run_close_to_next_open_backtest(cfg)
+    bars = pd.read_parquet(cfg.daily_bars_path)
+    bars.loc[bars["date"].eq(pd.Timestamp("2024-01-08")) & bars["ticker"].eq("T09"), "open"] = np.nan
+    bars.to_parquet(cfg.daily_bars_path, index=False)
+    result = run_close_to_next_open_backtest(cfg)
+    pd.testing.assert_series_equal(result.target_positions["target_weight"], baseline.target_positions["target_weight"])
+    assumptions = result.metadata["missing_exit_assumption"]
+    assert assumptions["count"] == 1
+    assert assumptions["affected_signal_dates"] == 1
+    affected = result.orders[result.orders["assumed_zero_exit_return"]]
+    assert len(affected) == 1
+    assert assumptions["sum_absolute_position_weights"] == pytest.approx(affected["target_weight"].abs().sum())
+    assert affected["exit_price"].isna().all()
+    assert result.daily["assumed_zero_exit_count"].sum() == 1
+    assert result.execution_quality["assumed_zero_exit_return"].sum() == 1
+    report_dir = write_daily_report(result, cfg.reports_dir, signal_date=pd.Timestamp("2024-01-04"))
+    assert "Idealized research" in (report_dir / "summary.md").read_text()
+    saved_metadata = json.loads((report_dir / "pipeline_metadata.json").read_text())
+    assert saved_metadata["simulation_mode"] == "idealized"
+    assert saved_metadata["missing_exit_assumption"]["count"] == 1

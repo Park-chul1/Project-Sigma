@@ -4,7 +4,7 @@ import pytest
 
 from factor_pipeline.universe import (
     build_nasdaq_membership_mask, exclude_bottom_market_cap,
-    load_wrds_universe_mask, validate_wrds_source,
+    load_wrds_universe_mask, validate_wrds_source, validate_fundamentals_link_method,
 )
 
 
@@ -46,7 +46,25 @@ def test_cap_floor_rounds_up_breaks_ties_by_id_and_rejects_unknown_caps():
 
 
 def test_unknown_vendor_artifacts_fail_closed(tmp_path):
-    with pytest.raises(ValueError, match="Compustat/WRDS"):
+    with pytest.raises(ValueError, match="CRSP/WRDS"):
         validate_wrds_source(pd.DataFrame({"ticker": ["A"]}))
     with pytest.raises(FileNotFoundError):
         load_wrds_universe_mask(tmp_path, pd.date_range("2024-01-01", periods=1), ["A"])
+
+
+@pytest.mark.parametrize("source", ["compustat_wrds", "massive", "legacy"])
+def test_pre_crsp_artifacts_cannot_be_reused(source):
+    with pytest.raises(ValueError, match="CRSP/WRDS"):
+        validate_wrds_source(pd.DataFrame({"ticker": ["10001"], "source": [source]}))
+
+
+def test_saved_link_provenance_must_match_explicit_configuration(tmp_path):
+    import json
+
+    assert validate_fundamentals_link_method(tmp_path, None) is None
+    with pytest.raises(ValueError, match="Missing pipeline_summary"):
+        validate_fundamentals_link_method(tmp_path, "historical_cusip")
+    (tmp_path / "pipeline_summary.json").write_text(json.dumps({"data_policy": {"fundamentals_link_method": "ccm"}}))
+    with pytest.raises(ValueError, match="configuration requires 'historical_cusip'"):
+        validate_fundamentals_link_method(tmp_path, "historical_cusip")
+    assert validate_fundamentals_link_method(tmp_path, "ccm") == "ccm"

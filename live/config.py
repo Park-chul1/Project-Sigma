@@ -32,9 +32,10 @@ class LiveConfig:
     IBKR_BROKER_CLIENT_ID: int = 72
     IBKR_ACCOUNT: str | None = None
     WRDS_USERNAME: str | None = None
-    WRDS_CACHE_PATH: Path = Path("data/wrds_api_cache")
+    WRDS_FUNDAMENTALS_LINK_METHOD: str = "historical_cusip"
+    WRDS_CACHE_PATH: Path = Path("data/cache_crsp")
     WRDS_PREFETCH_DAYS: int = 400
-    MEMBERSHIP_PATH: Path = Path("data/processed_wrds/nasdaq_membership.parquet")
+    MEMBERSHIP_PATH: Path = Path("data/processed_crsp/nasdaq_membership.parquet")
     LONG_SHORT: bool = True
     DRY_RUN: bool = False
     LOOKBACK_BARS: int = 260
@@ -42,21 +43,23 @@ class LiveConfig:
     MIN_EXPOSURE_COVERAGE: float = 0.70
     MIN_ORDER_DOLLARS: float = 100.0
     MARKET_TIMEZONE: str = "America/New_York"
-    CACHE_PATH: Path = Path("data/live_wrds/bars.parquet")
-    UNIVERSE_PATH: Path = Path("data/processed_wrds/tickers.csv")
-    UNIVERSE_BARS_PATH: Path = Path("data/processed_wrds/daily_bars.parquet")
-    FACTOR_PRED_PATH: Path = Path("data/processed_wrds/factor_returns.npy")
-    FACTOR_NAMES_PATH: Path = Path("data/processed_wrds/factor_names.csv")
+    CACHE_PATH: Path = Path("data/live_crsp/bars.parquet")
+    UNIVERSE_PATH: Path = Path("data/processed_crsp/tickers.csv")
+    UNIVERSE_BARS_PATH: Path = Path("data/processed_crsp/daily_bars.parquet")
+    FACTOR_PRED_PATH: Path = Path("data/processed_crsp/factor_returns.npy")
+    FACTOR_NAMES_PATH: Path = Path("data/processed_crsp/factor_names.csv")
     LOG_DIR: Path = Path("logs")
     PAPER_STARTING_EQUITY: float = 100_000.0
 
     def validate(self) -> None:
+        if self.WRDS_FUNDAMENTALS_LINK_METHOD not in {"ccm", "historical_cusip"}:
+            raise ValueError("WRDS_FUNDAMENTALS_LINK_METHOD must be ccm or historical_cusip")
         if self.DATA_PROVIDER.lower() not in {"wrds", "cache"}:
-            raise ValueError("DATA_PROVIDER must be wrds or cache; all market data must originate in Compustat WRDS")
+            raise ValueError("DATA_PROVIDER must be wrds or cache; all market data must originate in CRSP WRDS")
         if self.BAR_INTERVAL != "1d":
-            raise ValueError("Compustat WRDS supplies daily bars only; intraday market data is unsupported")
+            raise ValueError("CRSP WRDS supplies daily bars only; intraday market data is unsupported")
         if self.DELAY_MINUTES != 0:
-            raise ValueError("Minute-delay settings are unsupported for Compustat WRDS daily data")
+            raise ValueError("Minute-delay settings are unsupported for CRSP WRDS daily data")
         if self.PAPER_TRADING and self.ENABLE_REAL_TRADING:
             raise ValueError("PAPER_TRADING and ENABLE_REAL_TRADING cannot both be true")
         if not self.PAPER_TRADING and not self.ENABLE_REAL_TRADING:

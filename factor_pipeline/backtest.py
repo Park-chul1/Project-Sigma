@@ -128,6 +128,7 @@ def run_factor_backtest(
     min_return_coverage: float = 0.80,
     max_abs_return: float | None = 1.0,
     terminal_return_mask: np.ndarray | None = None,
+    label_delay_sessions: int = 1,
 ) -> dict:
     f_pred = predict_factor_returns(
         f,
@@ -135,6 +136,7 @@ def run_factor_backtest(
         lookback=lookback,
         ewma_halflife=ewma_halflife,
         min_periods=min_periods,
+        label_delay_sessions=label_delay_sessions,
     )
     scores = make_scores(X, f_pred, tradable_mask=tradable_mask)
     weights = make_positions_from_scores(

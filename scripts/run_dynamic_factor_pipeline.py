@@ -12,7 +12,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from factor_pipeline.estimation import estimate_factor_returns
-from factor_pipeline.universe import load_wrds_universe_mask
+from factor_pipeline.target_availability import require_legacy_close_target
+from factor_pipeline.universe import load_wrds_universe_mask, validate_wrds_source, validate_fundamentals_link_method
 from factors.kalman_filter import kalman_filter_factor_returns_from_ols
 from factors.regime_sensor import classify_regime
 from factors.blend import blend_factor_returns
@@ -21,12 +22,14 @@ from factors.dynamic_diagnostics import dynamic_factor_diagnostics, print_dynami
 
 def load_pipeline_data(out_dir: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str], list[str]]:
     """Load X, r, f_ols, dates, tickers, factor_names from clean pipeline output."""
+    require_legacy_close_target(out_dir, 'Dynamic factor pipeline')
     X = np.load(out_dir / "X.npy")
     r = np.load(out_dir / "r.npy")
     f_ols = np.load(out_dir / "factor_returns.npy")
     dates_df = pd.read_csv(out_dir / "dates.csv")
     dates = pd.to_datetime(dates_df["date"]).to_numpy()
-    tickers_df = pd.read_csv(out_dir / "tickers.csv")
+    tickers_df = pd.read_csv(out_dir / "tickers.csv", dtype={"ticker": str, "symbol": str})
+    validate_wrds_source(tickers_df, "dynamic pipeline security metadata")
     tickers = tickers_df["ticker"].tolist()
     policy_mask = load_wrds_universe_mask(out_dir, pd.DatetimeIndex(dates), tickers).to_numpy(dtype=bool)
     saved_mask = np.load(out_dir / "tradable_mask.npy")
@@ -62,8 +65,10 @@ def save_regime_thresholds(out_dir: Path, dates: np.ndarray, warning_threshold: 
 
 def main():
     parser = argparse.ArgumentParser(description="Dynamic factor estimation pipeline")
-    parser.add_argument("--input-dir", default="data/processed_wrds", help="Input directory with WRDS pipeline data")
-    parser.add_argument("--output-dir", default="data/processed_dynamic_wrds", help="Output directory for dynamic results")
+    parser.add_argument("--input-dir", default="data/processed_crsp", help="Input directory with WRDS pipeline data")
+    parser.add_argument("--fundamentals-link-method", default=None, choices=["ccm", "historical_cusip"],
+                        help="Require this linking provenance in the saved input model")
+    parser.add_argument("--output-dir", default="data/processed_dynamic_crsp", help="Output directory for dynamic results")
     parser.add_argument("--q-scale", type=float, default=1e-4, help="Kalman process noise scale")
     parser.add_argument("--r-scale", type=float, default=1e-2, help="Kalman measurement noise scale")
     parser.add_argument("--p0-scale", type=float, default=1.0, help="Kalman initial covariance scale")
@@ -75,6 +80,7 @@ def main():
     input_dir = Path(args.input_dir)
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    link_method = validate_fundamentals_link_method(input_dir, args.fundamentals_link_method)
 
     print("Loading clean pipeline data...")
     X, r, f_ols, dates, tickers, factor_names = load_pipeline_data(input_dir)
@@ -149,6 +155,21 @@ def main():
     tradable_path = input_dir / "tradable_mask.npy"
     if tradable_path.exists():
         shutil.copy(tradable_path, output_dir / "tradable_mask.npy")
+    for name in ("fundamental_factor_coverage.csv",):
+        source = input_dir / name
+        destination = output_dir / name
+        if source.resolve() != destination.resolve():
+            if source.exists():
+                shutil.copy(source, destination)
+            else:
+                destination.unlink(missing_ok=True)
+    audit_source = input_dir / "fundamental_link_audit"
+    audit_destination = output_dir / "fundamental_link_audit"
+    if audit_source.resolve() != audit_destination.resolve():
+        if audit_destination.exists():
+            shutil.rmtree(audit_destination)
+        if audit_source.exists():
+            shutil.copytree(audit_source, audit_destination)
 
     print("Generating diagnostics...")
     diag = dynamic_factor_diagnostics(
@@ -170,10 +191,12 @@ def main():
         lookback=args.lookback,
         warning_q=args.warning_q,
         break_q=args.break_q,
+        output_dir=output_dir,
     )
 
     # Save summary
     import json
+    diag["fundamentals_link_method"] = link_method
     with open(output_dir / "dynamic_factor_summary.json", "w") as f:
         json.dump(diag, f, indent=2, default=str)
 

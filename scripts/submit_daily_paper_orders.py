@@ -13,7 +13,7 @@ from live.paper_order_submitter import PaperSubmitConfig, submit_report_to_ibkr_
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Submit a daily report target portfolio to IBKR paper")
-    p.add_argument("--report-dir", required=True, help="reports/daily/YYYY-MM-DD directory")
+    p.add_argument("--report-dir", required=True, help="reports/daily_crsp/YYYY-MM-DD directory")
     p.add_argument("--host", default="172.30.1.41")
     p.add_argument("--port", type=int, default=7497)
     p.add_argument("--client-id", type=int, default=72)

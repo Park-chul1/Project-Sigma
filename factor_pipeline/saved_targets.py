@@ -8,6 +8,7 @@ import pandas as pd
 
 from factor_pipeline.signals import make_quantile_long_short_weights, make_scores, predict_factor_returns
 from factor_pipeline.universe import load_wrds_universe_mask, validate_wrds_source
+from factor_pipeline.target_availability import require_legacy_close_target
 
 
 def load_pipeline_target_weights(
@@ -15,6 +16,7 @@ def load_pipeline_target_weights(
     ewma_halflife: float = 20.0, min_periods: int = 5, quantile: float = 0.10,
     gross: float = 2.0,
 ) -> tuple[list[str], np.ndarray]:
+    require_legacy_close_target(path, 'Broker target loader')
     from live.data import load_broker_symbol_map
 
     if method == "oracle":
@@ -73,6 +75,7 @@ def load_wrds_closing_prices(path: Path, symbols: list[str], date_index: int = -
     metadata = pd.read_csv(path / "tickers.csv", dtype={"ticker": str, "symbol": str})
     validate_wrds_source(bars, "Daily bars")
     validate_wrds_source(metadata, "Security metadata")
+    bars["ticker"] = bars["ticker"].astype(str)
     bars = bars[pd.to_datetime(bars["date"]).dt.normalize().eq(asof)]
     if not {"ticker", "symbol", "delisted_utc"}.issubset(metadata):
         raise ValueError("WRDS metadata requires stable IDs, symbols, and delisted_utc")

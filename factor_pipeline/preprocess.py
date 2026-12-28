@@ -15,7 +15,9 @@ def winsorize_cross_section(
     Missing values are not imputed here. If too few names are available on a
     date, that date is marked unavailable for this factor.
     """
-    out = df.copy().astype(float)
+    # Undefined ratios are missing observations, not extreme valid values.
+    # Mask infinities before clipping so they cannot become observed tails.
+    out = df.where(np.isfinite(df)).copy().astype(float)
     for idx, row in out.iterrows():
         vals = row[np.isfinite(row)]
         if vals.size < min_names:
@@ -64,6 +66,8 @@ def preprocess_factor_dict(
     upper: float = 0.99,
     max_factor_corr: float = 0.999,
     corr_min_overlap: int = 100,
+    consume_input: bool = False,
+    fixed_schema: bool = False,
 ) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
     """Preprocess all factors and drop unusable ones.
 
@@ -71,10 +75,14 @@ def preprocess_factor_dict(
     construction, winsorization, and z-scoring. The threshold is intentionally
     configurable because tiny smoke tests have much less coverage than a full
     NASDAQ run.
+
+    When consume_input is true, remove each raw panel from the supplied
+    dictionary as it is processed to keep full-universe builds within memory.
     """
     processed: dict[str, pd.DataFrame] = {}
     rows: list[dict] = []
-    for name, raw in factors.items():
+    for name in list(factors):
+        raw = factors.pop(name) if consume_input else factors[name]
         raw_arr = raw.to_numpy(dtype=float)
         raw_fin = np.isfinite(raw_arr)
         z = preprocess_factor(raw, min_names=min_names, lower=lower, upper=upper)
@@ -82,7 +90,7 @@ def preprocess_factor_dict(
         z_fin = np.isfinite(z_arr)
         finite_ratio = float(z_fin.mean()) if z_arr.size else 0.0
         finite_dates = int(np.isfinite(z_arr).any(axis=1).sum()) if z_arr.ndim == 2 else 0
-        kept = finite_ratio >= min_factor_coverage and finite_dates > 0
+        kept = fixed_schema or (finite_ratio >= min_factor_coverage and finite_dates > 0)
         rows.append({
             "factor": name,
             "kept": bool(kept),
@@ -97,13 +105,12 @@ def preprocess_factor_dict(
         })
         if kept:
             processed[name] = z
+        del raw, raw_arr, raw_fin, z, z_arr, z_fin
     diag = pd.DataFrame(rows)
-    processed, diag = drop_highly_correlated_factors(
-        processed,
-        diag,
-        threshold=max_factor_corr,
-        min_overlap=corr_min_overlap,
-    )
+    if not fixed_schema:
+        processed, diag = drop_highly_correlated_factors(
+            processed, diag, threshold=max_factor_corr, min_overlap=corr_min_overlap,
+        )
     diag = diag.sort_values(["kept", "processed_finite_ratio", "factor"], ascending=[False, False, True])
     return processed, diag
 
@@ -187,6 +194,8 @@ def build_exposure_tensor(
     universe_mask: pd.DataFrame | None = None,
     max_factor_corr: float = 0.999,
     corr_min_overlap: int = 100,
+    consume_input: bool = False,
+    fixed_schema: bool = False,
 ) -> tuple[np.ndarray, list[str], pd.DataFrame]:
     """Build X[T,N,K] from raw factor panels.
 
@@ -202,8 +211,19 @@ def build_exposure_tensor(
     7. remaining NaNs are optionally filled with 0, the cross-sectional neutral
        exposure after z-scoring. This keeps regressions usable without leaking
        future data.
+
+    consume_input opts into emptying the caller's factor dictionary while
+    preprocessing. The default preserves all caller-owned panels.
     """
-    factors = apply_universe_mask(factors, universe_mask)
+    shape = next(iter(factors.values())).shape if factors else (0, 0)
+    if consume_input and universe_mask is not None and factors:
+        for name in list(factors):
+            raw = factors[name]
+            mask = universe_mask.reindex(index=raw.index, columns=raw.columns, fill_value=False)
+            factors[name] = raw.where(mask)
+        del raw, mask
+    else:
+        factors = apply_universe_mask(factors, universe_mask)
     processed, diag = preprocess_factor_dict(
         factors,
         min_names=min_names,
@@ -212,20 +232,17 @@ def build_exposure_tensor(
         upper=upper,
         max_factor_corr=max_factor_corr,
         corr_min_overlap=corr_min_overlap,
+        consume_input=consume_input,
+        fixed_schema=fixed_schema,
     )
     names = list(processed.keys())
     if not names:
-        # Preserve expected T,N from first raw factor if possible.
-        if factors:
-            first = next(iter(factors.values()))
-            return np.empty((len(first.index), len(first.columns), 0), dtype=float), [], diag
-        return np.empty((0, 0, 0), dtype=float), [], diag
+        return np.empty((*shape, 0), dtype=float), [], diag
 
-    arrs = []
-    for name in names:
-        a = processed[name].to_numpy(dtype=float)
+    X = np.empty((*next(iter(processed.values())).shape, len(names)), dtype=float)
+    for i, name in enumerate(names):
+        a = processed.pop(name).to_numpy(dtype=float)
+        X[:, :, i] = a
         if fill_missing:
-            a = np.where(np.isfinite(a), a, 0.0)
-        arrs.append(a)
-    X = np.stack(arrs, axis=2)  # T x N x K
+            np.copyto(X[:, :, i], 0.0, where=~np.isfinite(a))
     return X, names, diag

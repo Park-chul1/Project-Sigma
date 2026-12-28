@@ -1,4 +1,4 @@
-"""Warm the Compustat daily cache; daily signal/execution jobs own trading."""
+"""Warm the CRSP daily cache; daily signal/execution jobs own trading."""
 from __future__ import annotations
 
 import argparse
@@ -14,7 +14,7 @@ from live.data import load_universe, make_provider, update_local_bar_cache
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Prefetch Compustat WRDS daily bars for the NASDAQ universe")
+    parser = argparse.ArgumentParser(description="Prefetch CRSP WRDS daily bars for the NASDAQ universe")
     parser.add_argument("--config", default=None, help="Optional WRDS live JSON configuration")
     parser.add_argument("--prefetch-history", action="store_true", help="Fetch historical daily bars")
     parser.add_argument("--prefetch-only", action="store_true", help="Fetch bars without generating signals or orders")
@@ -23,7 +23,7 @@ def main() -> None:
     args = parser.parse_args()
     if not args.prefetch_only:
         parser.error(
-            "Compustat WRDS is daily only. Use --prefetch-only for cache updates, "
+            "CRSP WRDS is daily only. Use --prefetch-only for cache updates, "
             "scripts/run_after_close_job.py for signals, and scripts/submit_daily_paper_orders.py for execution."
         )
     config = load_config(args.config)

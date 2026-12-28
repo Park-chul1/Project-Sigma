@@ -11,8 +11,9 @@ import numpy as np
 import pandas as pd
 
 from factor_pipeline.signals import predict_factor_returns
-from factor_pipeline.panel import DELISTING_RECOVERY_FRACTION, delisting_dates
-from factor_pipeline.universe import build_nasdaq_membership_mask, exclude_bottom_market_cap, validate_wrds_source
+from factor_pipeline.target_availability import read_target_availability
+from factor_pipeline.panel import TERMINAL_VALUE_POLICY, corporate_action_values, delisting_dates
+from factor_pipeline.universe import WRDS_SOURCE, build_nasdaq_membership_mask, exclude_bottom_market_cap, validate_wrds_source, validate_fundamentals_link_method
 
 
 REQUIRED_REPORT_FILES = [
@@ -35,11 +36,12 @@ REQUIRED_REPORT_FILES = [
 
 @dataclass(frozen=True)
 class DailyBacktestConfig:
-    input_dir: Path = Path("data/processed_wrds")
-    out_dir: Path = Path("data/close_to_next_open_backtest")
+    input_dir: Path = Path("data/processed_crsp")
+    fundamentals_link_method: str | None = None
+    out_dir: Path = Path("data/close_to_next_open_backtest_crsp")
     daily_bars_path: Path | None = None
     execution_bars_path: Path | None = None
-    reports_dir: Path = Path("reports/daily")
+    reports_dir: Path = Path("reports/daily_crsp")
     start_date: str | None = None
     end_date: str | None = None
     rebalance_frequency: str = "daily"
@@ -74,6 +76,8 @@ class DailyBacktestConfig:
     lookback: int = 20
     ewma_halflife: float = 20.0
     min_periods: int = 5
+    label_delay_sessions: int = 1
+    target_return_kind: str = "close_to_close"
     min_names_per_side: int = 5
     residual_outlier_z_threshold: float = 3.0
     initial_equity: float = 100_000.0
@@ -82,9 +86,12 @@ class DailyBacktestConfig:
     use_point_in_time_universe: bool = True
     missing_execution_policy: str = "fail"
     missing_price_policy: str = "fail"
+    simulation_mode: str = "strict"
     cost_basis: str = "full_notional"
 
     def validate(self) -> None:
+        if self.fundamentals_link_method not in {None, "ccm", "historical_cusip"}:
+            raise ValueError("fundamentals_link_method must be ccm or historical_cusip")
         if self.rebalance_frequency != "daily":
             raise NotImplementedError("Only daily rebalance_frequency is implemented")
         if self.start_date is not None and self.end_date is not None and pd.Timestamp(self.start_date) > pd.Timestamp(self.end_date):
@@ -111,6 +118,12 @@ class DailyBacktestConfig:
             raise ValueError("execution_price_mode must be open, vwap_proxy, or open_plus_slippage")
         if self.forecast_method == "oracle":
             raise ValueError("oracle forecast is prohibited for the canonical daily backtest")
+        if isinstance(self.label_delay_sessions, (bool, np.bool_)) or not isinstance(self.label_delay_sessions, (int, np.integer)) or self.label_delay_sessions < 1:
+            raise ValueError("label_delay_sessions must be a positive integer")
+        if self.target_return_kind not in {"close_to_close", "next_open_to_following_open"}:
+            raise ValueError("Unsupported target_return_kind")
+        if self.target_return_kind == "next_open_to_following_open" and self.label_delay_sessions < 2:
+            raise ValueError("Next-open to following-open targets require label_delay_sessions >= 2")
         if self.transaction_cost_bps < 0 or self.slippage_bps < 0:
             raise ValueError("transaction_cost_bps and slippage_bps must be non-negative")
         if self.min_net_alpha_after_cost_bps < 0:
@@ -139,8 +152,16 @@ class DailyBacktestConfig:
             raise ValueError("missing_execution_policy must be fail or drop")
         if not self.use_point_in_time_universe:
             raise ValueError("Point-in-time NASDAQ membership and market-cap exclusion are mandatory")
-        if self.missing_price_policy != "fail":
-            raise ValueError("missing_price_policy must be fail; only confirmed delistings receive 50% recovery")
+        if self.simulation_mode not in {"strict", "idealized"}:
+            raise ValueError("simulation_mode must be strict or idealized")
+        if self.missing_price_policy not in {"fail", "zero_return"}:
+            raise ValueError("missing_price_policy must be fail or explicitly idealized zero_return; confirmed delistings require observed terminal values")
+        if self.missing_price_policy == "zero_return" and self.simulation_mode != "idealized":
+            raise ValueError("missing_price_policy=zero_return requires simulation_mode=idealized")
+        if self.simulation_mode == "idealized" and any(
+            cost != 0 for cost in (self.transaction_cost_bps, self.slippage_bps, self.turnover_penalty_bps)
+        ):
+            raise ValueError("idealized simulation requires zero transaction_cost_bps, slippage_bps, and turnover_penalty_bps")
         if self.cost_basis not in {"full_notional", "half_turnover"}:
             raise ValueError("cost_basis must be full_notional or half_turnover")
 
@@ -178,20 +199,36 @@ def config_from_dict(raw: dict[str, Any]) -> DailyBacktestConfig:
     return cfg
 
 
+def validate_model_target_availability(input_dir: Path, cfg: DailyBacktestConfig) -> dict[str, Any]:
+    """Require explicit, matching timing metadata for nonlegacy label targets."""
+    path = input_dir / "target_availability.json"
+    if not path.exists():
+        if cfg.target_return_kind != "close_to_close" or cfg.label_delay_sessions != 1:
+            raise ValueError("Nonlegacy targets require target_availability.json with explicit label timing")
+        return {"target_return_kind": "close_to_close", "label_delay_sessions": 1,
+                "metadata_status": "legacy close-to-close default; terminal availability is separately masked"}
+    metadata = read_target_availability(input_dir)
+    if metadata.get("target_return_kind") != cfg.target_return_kind:
+        raise ValueError("target_return_kind does not match target_availability.json")
+    if metadata.get("label_delay_sessions") != cfg.label_delay_sessions:
+        raise ValueError("label_delay_sessions does not match target_availability.json")
+    return metadata
+
+
 def load_processed_inputs(input_dir: Path) -> dict[str, Any]:
     X = np.load(input_dir / "X.npy")
     f = np.load(input_dir / "factor_returns.npy")
     r = np.load(input_dir / "r.npy") if (input_dir / "r.npy").exists() else None
     tradable = np.load(input_dir / "tradable_mask.npy") if (input_dir / "tradable_mask.npy").exists() else np.ones(X.shape[:2], dtype=bool)
     dates = pd.to_datetime(pd.read_csv(input_dir / "dates.csv")["date"]).dt.normalize()
-    tickers_df = pd.read_csv(input_dir / "tickers.csv")
+    tickers_df = pd.read_csv(input_dir / "tickers.csv", dtype={"ticker": str, "symbol": str})
     ticker_col = "ticker" if "ticker" in tickers_df.columns else tickers_df.columns[0]
     tickers = tickers_df[ticker_col].astype(str).tolist()[: X.shape[1]]
     ticker_metadata = tickers_df.iloc[: X.shape[1]].copy()
     validate_wrds_source(ticker_metadata, "processed ticker metadata")
     membership_path = input_dir / "nasdaq_membership.parquet"
     if not membership_path.exists():
-        raise ValueError("Processed inputs require Compustat WRDS nasdaq_membership.parquet; rebuild the pipeline")
+        raise ValueError("Processed inputs require CRSP WRDS nasdaq_membership.parquet; rebuild the pipeline")
     membership = pd.read_parquet(membership_path)
     validate_wrds_source(membership, "NASDAQ membership")
     factor_df = pd.read_csv(input_dir / "factor_names.csv")
@@ -215,9 +252,12 @@ def load_daily_price_panels(path: Path | None, dates: pd.DatetimeIndex, tickers:
         return {}
     bars = pd.read_parquet(path)
     validate_wrds_source(bars, "daily price bars")
+    if "dlydelflg" in bars and bars["dlydelflg"].ne("N").any():
+        raise ValueError("Terminal-value accounting requires only ordinary CIZ rows (DlyDelFlg=N); terminal rows would double count")
     if "date" not in bars.columns or "ticker" not in bars.columns:
         raise ValueError("daily_bars_path must contain date and ticker columns")
     bars = bars.copy()
+    bars["ticker"] = bars["ticker"].astype(str)
     bars["date"] = pd.to_datetime(bars["date"]).dt.normalize()
     panels: dict[str, pd.DataFrame] = {}
     for col in ["open", "close", "vwap", "volume", "raw_open", "raw_close", "raw_volume", "market_cap"]:
@@ -460,6 +500,7 @@ def compute_execution_returns(
     return_panels: dict[str, pd.DataFrame] | None = None,
     ticker_metadata: pd.DataFrame | None = None,
 ) -> tuple[np.ndarray, pd.DataFrame, list[str]]:
+    cfg.validate()
     warnings: list[str] = []
     T, N = weights.shape
     realized = np.full((T, N), np.nan)
@@ -479,14 +520,11 @@ def compute_execution_returns(
     return_exit_price = np.full((T, N), np.nan)
     events = delisting_dates(ticker_metadata, tickers)
     known_events = [(i, event, int(dates.searchsorted(event, side="left"))) for i, event in enumerate(events) if pd.notna(event)]
+    raw_terminal = corporate_action_values(pd.DataFrame(close_arr, index=dates, columns=tickers), ticker_metadata).set_index("ticker")
+    adjusted_terminal = corporate_action_values(pd.DataFrame(return_close_arr, index=dates, columns=tickers), ticker_metadata).set_index("ticker")
     settled = np.zeros((T, N), dtype=bool)
+    assumed_zero_exit_return = np.zeros((T, N), dtype=bool)
     blocked_entry = np.zeros((T, N), dtype=bool)
-
-    def last_quote(opens: np.ndarray, closes: np.ndarray, start: int, end: int, column: int) -> float:
-        # Opens precede closes; never search before entry or beyond the event.
-        quotes = np.column_stack([opens[start:end, column], closes[start:end, column]]).reshape(-1)
-        valid = quotes[np.isfinite(quotes) & (quotes > 0)]
-        return float(valid[-1]) if valid.size else np.nan
 
     for t in range(max(0, T - cfg.holding_period_days)):
         exec_t = t + 1
@@ -504,15 +542,15 @@ def compute_execution_returns(
                 return_execution_price[t, i] = np.nan
                 return_exit_price[t, i] = np.nan
             elif event <= dates[exit_t]:
-                exit_price[t, i] = DELISTING_RECOVERY_FRACTION * last_quote(open_arr, close_arr, exec_t, event_end, i)
-                return_exit_price[t, i] = DELISTING_RECOVERY_FRACTION * last_quote(return_open_arr, return_close_arr, exec_t, event_end, i)
+                exit_price[t, i] = raw_terminal.loc[tickers[i], "terminal_value"]
+                return_exit_price[t, i] = adjusted_terminal.loc[tickers[i], "terminal_value"]
                 exit_dates[t, i] = event.to_datetime64()
                 settled[t, i] = True
         valid = (
             np.isfinite(execution_price[t]) & (execution_price[t] > 0)
-            & np.isfinite(exit_price[t]) & (exit_price[t] > 0)
+            & np.isfinite(exit_price[t]) & ((exit_price[t] > 0) | (settled[t] & (exit_price[t] == 0)))
             & np.isfinite(return_execution_price[t]) & (return_execution_price[t] > 0)
-            & np.isfinite(return_exit_price[t]) & (return_exit_price[t] > 0)
+            & np.isfinite(return_exit_price[t]) & ((return_exit_price[t] > 0) | (settled[t] & (return_exit_price[t] == 0)))
         )
         with np.errstate(divide="ignore", invalid="ignore"):
             realized[t, valid] = return_exit_price[t, valid] / return_execution_price[t, valid] - 1.0
@@ -532,16 +570,35 @@ def compute_execution_returns(
         weights[missing_execution] = 0.0
         warnings.append(f"Missing next-open prices caused orders to be treated as unfilled (missing_execution_policy=drop). count={int(missing_execution.sum())}, sample={sample}")
         active = executable & (np.abs(weights) > 1e-12)
-    missing_exit = active & ~(np.isfinite(exit_price) & (exit_price > 0))
+    # A missing adjusted entry is a data-basis error, even if the raw exit is
+    # also absent. The research convention must not conceal that error.
+    missing_return_entry = active & ~(np.isfinite(return_execution_price) & (return_execution_price > 0))
+    if missing_return_entry.any():
+        sample = _format_missing_price_samples(missing_return_entry, dates, tickers)
+        raise RuntimeError(f"Adjusted return entry price is missing for active positions with valid raw execution prices. count={int(missing_return_entry.sum())}, sample={sample}")
+    missing_exit = active & ~(np.isfinite(exit_price) & ((exit_price > 0) | (settled & (exit_price == 0))))
+    if cfg.missing_price_policy == "zero_return":
+        # Explicit, opt-in research placeholder: retain the original position
+        # weight, and do not invent a quote or renormalize the remaining book.
+        # Failed confirmed-delisting settlements still fail below.
+        assumed_zero_exit_return = missing_exit & ~settled
+        realized[assumed_zero_exit_return] = 0.0
+        if assumed_zero_exit_return.any():
+            warnings.append(
+                "IDEALIZED RESEARCH: missing ordinary exit prices assigned 0% return "
+                "at original weights; no exit fill price was fabricated. "
+                f"count={int(assumed_zero_exit_return.sum())}"
+            )
+        missing_exit &= ~assumed_zero_exit_return
     if missing_exit.any():
         sample = _format_missing_price_samples(missing_exit, dates, tickers)
-        raise RuntimeError(f"Missing exit price for active positions without a confirmed, priceable delisting; ordinary quote gaps cannot receive a recovery assumption. count={int(missing_exit.sum())}, sample={sample}")
+        raise RuntimeError(f"Missing exit price or unresolved confirmed delisting terminal value; missing actual outcomes/basis prices cannot receive a recovery assumption. count={int(missing_exit.sum())}, sample={sample}")
     missing_return_price = active & ~np.isfinite(realized)
     if missing_return_price.any():
         sample = _format_missing_price_samples(missing_return_price, dates, tickers)
         raise RuntimeError(f"Adjusted return price is missing for active positions with valid raw execution prices. count={int(missing_return_price.sum())}, sample={sample}")
     if (settled & active).any():
-        warnings.append(f"Confirmed delistings settled at 50% of the last valid pre-event price. count={int((settled & active).sum())}")
+        warnings.append(f"Confirmed delistings marked once at final exchange close times (1 + CRSP delret); cash/payment timing and successor-stock delivery are not modeled. count={int((settled & active).sum())}")
     if cfg.max_abs_return is not None:
         clipped = np.isfinite(realized) & (np.abs(realized) > cfg.max_abs_return) & ~settled
         if (clipped & active).any():
@@ -556,7 +613,11 @@ def compute_execution_returns(
         "signal_price": signal_price.reshape(-1),
         "execution_price": execution_price.reshape(-1),
         "exit_price": exit_price.reshape(-1),
+        "adjusted_execution_price": return_execution_price.reshape(-1),
+        "adjusted_exit_price": return_exit_price.reshape(-1),
         "delisting_settlement": settled.reshape(-1),
+        "terminal_value_is_cash_payment": np.zeros(T * N, dtype=bool),
+        "assumed_zero_exit_return": assumed_zero_exit_return.reshape(-1),
     })
     return realized, prices, warnings
 
@@ -913,11 +974,13 @@ def build_quantile_summary(dates: pd.DatetimeIndex, alpha: np.ndarray, realized:
 
 def run_close_to_next_open_backtest(cfg: DailyBacktestConfig) -> DailyBacktestResult:
     cfg.validate()
+    target_availability = validate_model_target_availability(cfg.input_dir, cfg)
+    fundamentals_link_method = validate_fundamentals_link_method(cfg.input_dir, cfg.fundamentals_link_method)
     data = load_processed_inputs(cfg.input_dir)
     X, f, saved_r, tradable = data["X"], data["f"], data["r"], data["tradable"]
     dates, tickers, factor_names = data["dates"], data["tickers"], data["factor_names"]
     ticker_metadata = data["ticker_metadata"]
-    f_pred = predict_factor_returns(f, method=cfg.forecast_method, lookback=cfg.lookback, ewma_halflife=cfg.ewma_halflife, min_periods=cfg.min_periods)
+    f_pred = predict_factor_returns(f, method=cfg.forecast_method, lookback=cfg.lookback, ewma_halflife=cfg.ewma_halflife, min_periods=cfg.min_periods, label_delay_sessions=cfg.label_delay_sessions)
     warnings = check_timing(dates, f, f_pred, cfg.forecast_method)
     if cfg.start_date is not None or cfg.end_date is not None:
         start = pd.Timestamp(cfg.start_date).normalize() if cfg.start_date is not None else dates[0]
@@ -942,12 +1005,12 @@ def run_close_to_next_open_backtest(cfg: DailyBacktestConfig) -> DailyBacktestRe
     cap_mask = exclude_bottom_market_cap(panels["market_cap"], membership_mask)
     tradable = np.asarray(tradable, dtype=bool) & pit_mask & cap_mask.to_numpy(dtype=bool)
     pit_stats.update({
-        "membership_source": "compustat_wrds",
+        "membership_source": WRDS_SOURCE,
         "universe": "NASDAQ",
         "membership_observations": int(membership_mask.to_numpy(dtype=bool).sum()),
         "market_cap_bottom_excluded_fraction": 0.2,
         "eligible_after_market_cap": int(cap_mask.to_numpy(dtype=bool).sum()),
-        "delisting_recovery_fraction": DELISTING_RECOVERY_FRACTION,
+        "terminal_value_policy": TERMINAL_VALUE_POLICY,
     })
     bars_start, bars_end = daily_bars_date_range(cfg.daily_bars_path)
     exec_bars_start, exec_bars_end = daily_bars_date_range(exec_bars_path)
@@ -955,7 +1018,7 @@ def run_close_to_next_open_backtest(cfg: DailyBacktestConfig) -> DailyBacktestRe
     signal_price = None
     if {"close", "volume"}.issubset(panels):
         signal_price = panels.get("raw_close", panels["close"]).to_numpy(dtype=float)
-        dollar_volume = panels["close"].to_numpy(dtype=float) * panels["volume"].to_numpy(dtype=float)
+        dollar_volume = panels.get("raw_close", panels["close"]).to_numpy(dtype=float) * panels.get("raw_volume", panels["volume"]).to_numpy(dtype=float)
     alpha, contrib = compute_alpha_and_contributions(X, f_pred)
     weights, filter_info = build_daily_weights(alpha, tradable, dollar_volume, cfg, price=signal_price)
     realized, price_frame, price_warnings = compute_execution_returns(
@@ -977,6 +1040,9 @@ def run_close_to_next_open_backtest(cfg: DailyBacktestConfig) -> DailyBacktestRe
     risk_eligible = tradable & np.isfinite(realized)
     risk_eligible[first_non_executable:] = False
     weights, risk_controls = apply_dynamic_risk_controls(weights, realized, cfg, eligible=risk_eligible)
+    assumed_zero_exit = price_frame["assumed_zero_exit_return"].to_numpy(dtype=bool).reshape(weights.shape)
+    assumed_zero_exit &= np.abs(weights) > 1e-12
+    assumed_zero_exit_exposure = np.where(assumed_zero_exit, np.abs(weights), 0.0).sum(axis=1)
     previous_weights = np.vstack([np.zeros((1, weights.shape[1])), weights[:-1]])
     returns, turnover, costs, turnover_penalty = portfolio_pnl(weights, realized, cfg)
     equity = np.cumprod(1.0 + np.where(np.isfinite(returns), returns, 0.0))
@@ -997,6 +1063,8 @@ def run_close_to_next_open_backtest(cfg: DailyBacktestConfig) -> DailyBacktestRe
         "short_exposure": np.clip(weights, None, 0).sum(axis=1),
         "number_long": (weights > 0).sum(axis=1),
         "number_short": (weights < 0).sum(axis=1),
+        "assumed_zero_exit_count": assumed_zero_exit.sum(axis=1),
+        "assumed_zero_exit_gross_exposure": assumed_zero_exit_exposure,
     })
     if not risk_controls.empty:
         daily = daily.join(risk_controls.drop(columns=["row"]).reset_index(drop=True))
@@ -1021,7 +1089,7 @@ def run_close_to_next_open_backtest(cfg: DailyBacktestConfig) -> DailyBacktestRe
     prices = price_frame.copy()
     prices["ticker"] = [tickers[i] for i in prices["ticker_index"]]
     price_lookup = prices.set_index(["signal_date", "ticker"])
-    for col in ["signal_price", "execution_price", "exit_price", "execution_date", "exit_date"]:
+    for col in ["signal_price", "execution_price", "exit_price", "adjusted_execution_price", "adjusted_exit_price", "execution_date", "exit_date", "delisting_settlement", "assumed_zero_exit_return"]:
         order_rows[col] = [price_lookup.loc[(pd.Timestamp(r.signal_date), r.ticker), col] if (pd.Timestamp(r.signal_date), r.ticker) in price_lookup.index else np.nan for r in order_rows.itertuples()]
     order_rows["holding_period_days"] = cfg.holding_period_days
     execution_quality = order_rows.rename(columns={"order_weight_delta": "planned_weight_delta", "execution_price": "planned_price"}).copy()
@@ -1044,6 +1112,7 @@ def run_close_to_next_open_backtest(cfg: DailyBacktestConfig) -> DailyBacktestRe
         "planned_price", "average_fill_price", "arrival_price", "close_price",
         "slippage_bps", "transaction_cost", "estimated_slippage_cost",
         "estimated_total_cost", "cost_basis", "order_status", "rejected_reason",
+        "assumed_zero_exit_return",
     ]]
     target_positions = alpha_rankings[[
         "signal_date", "ticker", "target_weight", "current_weight", "order_weight_delta",
@@ -1089,6 +1158,18 @@ def run_close_to_next_open_backtest(cfg: DailyBacktestConfig) -> DailyBacktestRe
     finite_by_factor = np.isfinite(X).mean(axis=(0, 1))
     metadata = {
         "run_timestamp": datetime.now(timezone.utc).isoformat(),
+        "simulation_mode": cfg.simulation_mode,
+        "performance_label": "Idealized research backtest; hypothetical gross performance" if cfg.simulation_mode == "idealized" else "Execution-price backtest",
+        "sample_boundary_policy": "Legacy final-entry fallback uses the same-session close when the scheduled exit open lies beyond the supplied panel; only complete holding periods should be used for a uniform open-to-open evaluation.",
+        "missing_exit_assumption": {
+            "policy": cfg.missing_price_policy,
+            "count": int(assumed_zero_exit.sum()),
+            "affected_signal_dates": int(assumed_zero_exit.any(axis=1).sum()),
+            "sum_absolute_position_weights": float(assumed_zero_exit_exposure.sum()),
+            "max_daily_gross_exposure": float(assumed_zero_exit_exposure.max()) if len(assumed_zero_exit_exposure) else 0.0,
+            "description": "Missing ordinary exit prices receive 0% return at retained weights; prices remain missing. Confirmed delistings require CRSP terminal values; payment timing is not modeled."
+            if cfg.missing_price_policy == "zero_return" else "Missing ordinary exit prices stop the backtest.",
+        },
         "git_commit_hash": _safe_git_hash(),
         "data_start_date": dates[0].date().isoformat() if len(dates) else None,
         "data_end_date": dates[-1].date().isoformat() if len(dates) else None,
@@ -1097,7 +1178,8 @@ def run_close_to_next_open_backtest(cfg: DailyBacktestConfig) -> DailyBacktestRe
         "universe_size_raw": len(tickers),
         "universe_size_after_filters": int(np.isfinite(alpha[-2]).sum()) if len(alpha) > 1 else 0,
         "factor_names": factor_names,
-        "model_config": {"forecast_method": cfg.forecast_method, "lookback": cfg.lookback, "ewma_halflife": cfg.ewma_halflife},
+        "model_config": {"forecast_method": cfg.forecast_method, "lookback": cfg.lookback, "ewma_halflife": cfg.ewma_halflife, "label_delay_sessions": cfg.label_delay_sessions, "target_return_kind": cfg.target_return_kind},
+        "target_availability": target_availability,
         "backtest_config": asdict(cfg) | {
             "input_dir": str(cfg.input_dir),
             "out_dir": str(cfg.out_dir),
@@ -1106,7 +1188,8 @@ def run_close_to_next_open_backtest(cfg: DailyBacktestConfig) -> DailyBacktestRe
             "return_bars_path": str(cfg.daily_bars_path) if cfg.daily_bars_path else None,
             "reports_dir": str(cfg.reports_dir),
         },
-        "data_source": str(exec_bars_path) if exec_bars_path else str(cfg.input_dir),
+        "data_source": WRDS_SOURCE,
+        "fundamentals_link_method": fundamentals_link_method,
         "input_files": {
             "input_dir": str(cfg.input_dir),
             "daily_bars_path": str(cfg.daily_bars_path) if cfg.daily_bars_path else None,
@@ -1203,6 +1286,10 @@ def write_daily_report(result: DailyBacktestResult, report_dir: Path, signal_dat
     qmd = md_table(latest_quantile[["bucket", "number_of_stocks", "average_alpha", "long_selected_count", "short_selected_count"]]) if not latest_quantile.empty else "No quantile data."
     summary = [
         f"# Daily Factor Report - {pd.Timestamp(signal_date).date().isoformat()}",
+        "",
+        f"**{metadata.get('performance_label', 'Execution-price backtest')}**",
+        f"Missing-exit policy: {metadata.get('missing_exit_assumption', {}).get('description', 'Not recorded')}",
+        f"Assumed zero-return position entries: {metadata.get('missing_exit_assumption', {}).get('count', 0)}; affected signal dates: {metadata.get('missing_exit_assumption', {}).get('affected_signal_dates', 0)}.",
         "",
         "## Model Decision",
         f"Generated close-based signals for execution on the next trading day. Proposed orders: {len(latest_orders)}. Expected turnover: {result.risk_summary.get('expected_turnover', 0):.4f}.",

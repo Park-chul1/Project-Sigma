@@ -1,18 +1,18 @@
 from __future__ import annotations
 
-"""Compustat North America over WRDS, with stable issue IDs and no fallback.
+"""CRSP CIZ market data and historically linked Compustat fundamentals over WRDS.
 
-Daily OHLC are split adjusted (price / AJEXDI); raw_* retain USD quotation
-prices. CSHTRD and CSHOC are shares, whereas FUNDQ currency and share amounts
-are millions. TRFD is joined from SEC_DTRT, not SEC_DPRC.
+The public ``ticker`` key is the permanent CRSP PERMNO rendered as a string;
+exchange symbols are display metadata. CIZ is the current CRSP format (legacy
+SIZ stops in December 2024). Prices use DlyCumFacPr and volume DlyCumFacShr.
+DlyVol is shares; DlyShrOut and DlyCap are thousands; FUNDQ amounts are millions.
 
-Schema references:
-https://wrds-www.wharton.upenn.edu/pages/wrds-research/database-linking-matrix/using-compustat-historical-identifier-notebook/
-https://www.crsp.org/wp-content/uploads/ccm_files/SecurityHeader.html
-S&P, Compustat Xpressfeed: Using the Data, chapter 3 (printed page 61):
-https://library.unist.ac.kr/libguide/wp-content/uploads/sites/2/2018/11/compustat.pdf
+Official schema and methodology references:
+https://wrds-www.wharton.upenn.edu/documents/2084/Webinar.pdf
+https://www.crsp.org/wp-content/uploads/guides/CRSP_US_Stock_%26_Indexes_Database_Guide_Flat_File_Format_2.0.pdf
+https://wrds-www.wharton.upenn.edu/pages/wrds-research/macros/wrds-macros-market-book-ratios/
 
-FUNDQ is the current standardized history and may contain restatements. RDQ
+FUNDQ is current standardized history and may contain restatements. RDQ
 availability prevents date lookahead, but is not a vintage/as-reported database.
 """
 
@@ -27,12 +27,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-SOURCE = "compustat_wrds"
-NASDAQ_EXCHANGE_CODE = "14"
-# WRDS distinguishes the earliest legacy EFFDATE (1988-07-28) from the actual
-# EXCHG history coverage start (1998-04-01). Do not mistake one old record for
-# a complete point-in-time exchange universe before that coverage start.
-EXCHANGE_HISTORY_START = pd.Timestamp("1998-04-01")
+SOURCE = "crsp_wrds"
+NASDAQ_EXCHANGE_CODE = "Q"
 
 
 def _connection_failure_message(exc: Exception, connect_timeout: int) -> str:
@@ -95,12 +91,18 @@ class WRDSClient:
     """
 
     def __init__(self, wrds_username: str | None = None, cache_dir: Path | str | None = None,
-                 use_cache: bool = True, *, connection: Any = None, connect_timeout: int = 60) -> None:
+                 use_cache: bool = True, *, connection: Any = None, connect_timeout: int = 60,
+                 refresh_cache: bool = False, fundamentals_link_method: str = "historical_cusip") -> None:
         if isinstance(connect_timeout, bool) or not isinstance(connect_timeout, int) or connect_timeout < 1:
             raise ValueError("connect_timeout must be an integer of at least 1 second")
         self.wrds_username = wrds_username or os.getenv("WRDS_USERNAME")
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         self.use_cache = use_cache
+        self.refresh_cache = refresh_cache
+        if fundamentals_link_method not in {"ccm", "historical_cusip"}:
+            raise ValueError("fundamentals_link_method must be ccm or historical_cusip")
+        self.fundamentals_link_method = fundamentals_link_method
+        self.link_audit: dict[str, Any] = {}
         self.connect_timeout = connect_timeout
         self._connection = connection
         self._schemas: dict[str, set[str]] = {}
@@ -143,19 +145,19 @@ class WRDSClient:
         payload = json.dumps({"version": 1, "source": SOURCE, "sql": sql, "params": params},
                              sort_keys=True, default=str, separators=(",", ":"))
         digest = hashlib.sha256(payload.encode()).hexdigest()
-        return self.cache_dir / "compustat_wrds_v1" / digest[:2] / f"{digest}.parquet"
+        return self.cache_dir / "crsp_wrds_v1" / digest[:2] / f"{digest}.parquet"
 
     def query(self, sql: str, params: dict[str, Any] | None = None) -> pd.DataFrame:
         params = dict(params or {})
         path = self._cache_path(sql, params)
-        if path is not None and path.exists():
+        if path is not None and path.exists() and not self.refresh_cache:
             return pd.read_parquet(path)
         connection = self._connect()
         try:
             frame = connection.raw_sql(sql, params=params)
         except Exception:
             # Database exceptions may contain connection credentials: do not echo them.
-            raise RuntimeError("WRDS Compustat query failed. Verify subscription/table access and schema; no alternate provider will be used.") from None
+            raise RuntimeError("WRDS CRSP/CCM/Compustat query failed. Verify subscription/table access and schema; no alternate provider will be used.") from None
         if not isinstance(frame, pd.DataFrame):
             raise RuntimeError("WRDS returned an invalid result instead of a dataframe.")
         frame.columns = [str(c).lower() for c in frame.columns]
@@ -179,7 +181,7 @@ class WRDSClient:
                   AND a.attnum > 0 AND NOT a.attisdropped""", {"table": table})
             self._schemas[table] = set(schema.get("column_name", pd.Series(dtype=str)).astype(str).str.lower())
         if not self._schemas[table]:
-            raise RuntimeError(f"Required WRDS table {table} is unavailable; verify Compustat subscription access.")
+            raise RuntimeError(f"Required WRDS table {table} is unavailable; verify CRSP/CCM/Compustat subscription access.")
         return self._schemas[table]
 
     def require_columns(self, table: str, required: set[str]) -> set[str]:
@@ -210,148 +212,289 @@ def _dates(start: Any, end: Any) -> tuple[pd.Timestamp, pd.Timestamp]:
 
 def _identifiers(frame: pd.DataFrame) -> pd.DataFrame:
     out = frame.copy()
-    for col, width in [("gvkey", 6), ("iid", 2)]:
-        if col not in out or out[col].isna().any():
-            raise RuntimeError(f"Compustat result has missing {col} identifiers.")
-        out[col] = out[col].astype(str).str.strip().str.replace(r"\.0$", "", regex=True).str.zfill(width)
-        if not out[col].str.fullmatch(r"[A-Za-z0-9]+").all():
-            raise RuntimeError(f"Compustat result has malformed {col} identifiers.")
-    out["ticker"] = out["gvkey"] + "_" + out["iid"]
+    if "permno" not in out:
+        raise RuntimeError("CRSP result has missing PERMNO identifiers.")
+    permno = pd.to_numeric(out["permno"], errors="coerce")
+    if permno.isna().any() or not (np.isfinite(permno) & permno.gt(0) & permno.eq(np.floor(permno))).all():
+        raise RuntimeError("CRSP result has missing or malformed PERMNO identifiers.")
+    out["permno"] = permno.astype("int64")
+    out["ticker"] = out["permno"].astype(str)
     return out
 
 
 def _members(membership: pd.DataFrame) -> pd.DataFrame:
     if membership.empty:
-        return pd.DataFrame(columns=["ticker", "gvkey", "iid", "symbol"])
-    return _identifiers(membership).drop_duplicates(["gvkey", "iid"])
+        return pd.DataFrame(columns=["ticker", "permno", "symbol"])
+    out = _identifiers(membership)
+    if "from_date" in out:
+        out = out.sort_values("from_date")
+    return out.drop_duplicates("permno", keep="last")
 
 
 def download_nasdaq_membership(client: WRDSClient, start: Any, end: Any) -> pd.DataFrame:
-    """Historical NASDAQ issue intervals, including inactive/delisted issues.
+    """Historical NASDAQ security intervals, including inactive/delisted issues.
 
-    EFFDATE and THRUDATE are inclusive; null THRUDATE is open ended. A current
-    ticker is display metadata only, never the historical security identifier.
-    No current status filter or index-constituent filter is applied.
+    CIZ security information intervals are inclusive. Only historical primary
+    exchange is filtered: no current-status, common-stock, or survivor filter
+    changes the existing all-NASDAQ universe policy.
     """
     first, last = _dates(start, end)
-    if first < EXCHANGE_HISTORY_START:
-        raise ValueError("Compustat EXCHG historical coverage begins 1998-04-01; earlier NASDAQ membership cannot be reconstructed reliably.")
-    client.require_columns("comp.sec_history", {"gvkey", "iid", "item", "itemvalue", "effdate", "thrudate"})
-    client.require_columns("comp.security", {"gvkey", "iid", "tic"})
-    raw = client.query("""SELECT h.gvkey, h.iid, s.tic AS symbol,
-            h.effdate AS from_date, h.thrudate AS thru_date
-        FROM comp.sec_history h
-        LEFT JOIN comp.security s ON s.gvkey = h.gvkey AND s.iid = h.iid
-        WHERE h.item = 'EXCHG' AND TRIM(h.itemvalue::text) = %(exchange)s
-          AND h.effdate <= %(end)s
-          AND (h.thrudate IS NULL OR h.thrudate >= %(start)s)
-        ORDER BY h.gvkey, h.iid, h.effdate""",
+    client.require_columns("crsp.stksecurityinfohist", {"permno", "ticker", "primaryexch", "secinfostartdt", "secinfoenddt"})
+    raw = client.query("""SELECT h.permno, h.ticker AS symbol,
+            h.secinfostartdt AS from_date, h.secinfoenddt AS thru_date
+        FROM crsp.stksecurityinfohist h
+        WHERE h.primaryexch = %(exchange)s
+          AND h.secinfostartdt <= %(end)s
+          AND (h.secinfoenddt IS NULL OR h.secinfoenddt >= %(start)s)
+        ORDER BY h.permno, h.secinfostartdt""",
         {"exchange": NASDAQ_EXCHANGE_CODE, "start": first.date().isoformat(), "end": last.date().isoformat()})
     if raw.empty:
-        raise RuntimeError("No historical NASDAQ membership returned by Compustat WRDS for the requested interval.")
+        raise RuntimeError("No historical NASDAQ membership returned by CRSP WRDS for the requested interval.")
     out = _identifiers(raw)
     for column in ("from_date", "thru_date"):
         out[column] = pd.to_datetime(out[column], errors="coerce").dt.normalize()
     if out["from_date"].isna().any():
-        raise RuntimeError("Compustat NASDAQ history contains missing effective dates.")
+        raise RuntimeError("CRSP NASDAQ history contains missing effective dates.")
     if (out["thru_date"].notna() & (out["thru_date"] < out["from_date"])).any():
-        raise RuntimeError("Compustat NASDAQ history contains an inverted membership interval.")
+        raise RuntimeError("CRSP NASDAQ history contains an inverted membership interval.")
     out["source"] = SOURCE
     return out.drop_duplicates().sort_values(["ticker", "from_date"]).reset_index(drop=True)
 
 
 def download_security_metadata(client: WRDSClient, membership: pd.DataFrame) -> pd.DataFrame:
-    """Use explicit issue termination dates; never infer delisting from bars.
+    """Use actual CRSP delisting events, never an exchange exit or missing bars.
 
-    DLDTEI/DLRSNI describe Compustat security inactivation, not necessarily the
-    exchange's legal delisting date. Both originals and provenance are retained.
-    A status marker alone or an exchange membership end is insufficient.
+    DelistingDt is the last CRSP exchange price date. The engine's exclusive
+    ``delisted_utc`` boundary is the next calendar day, preserving that final
+    close. CRSP's delist return values the terminal distribution downstream.
+    This event boundary does not establish the distribution's payment date.
+    No event means no delisting.
     """
     members = _members(membership)
     if members.empty:
-        return pd.DataFrame(columns=["ticker", "gvkey", "iid", "symbol", "delisted_utc", "source"])
-    client.require_columns("comp.security", {"gvkey", "iid", "tic", "dldtei", "dlrsni"})
-    raw = client.query("""SELECT gvkey, iid, tic AS symbol, dldtei, dlrsni
-        FROM comp.security WHERE gvkey IN %(gvkeys)s""",
-        {"gvkeys": tuple(sorted(members["gvkey"].unique()))})
-    raw = _identifiers(raw)
-    if raw.duplicated("ticker").any():
-        raise RuntimeError("Compustat security metadata has duplicate issue identifiers.")
-    out = members[["ticker", "gvkey", "iid"]].merge(raw[["ticker", "symbol", "dldtei", "dlrsni"]],
-        on="ticker", how="left", validate="one_to_one", indicator=True)
-    if out["_merge"].ne("both").any():
-        raise RuntimeError("Compustat security metadata is incomplete for historical NASDAQ issues.")
-    out = out.drop(columns="_merge")
-    out["dldtei"] = pd.to_datetime(out["dldtei"], errors="coerce").dt.normalize()
-    reason = out["dlrsni"].astype("string").str.strip()
-    explicit = out["dldtei"].notna() & reason.notna() & reason.ne("")
-    out["delisted_utc"] = out["dldtei"].where(explicit)
-    out["delisting_source"] = np.where(explicit, "comp.security.dldtei_dlrsni", "")
+        return pd.DataFrame(columns=["ticker", "permno", "symbol", "delisted_utc", "source"])
+    fields = ["permno", "delistingdt", "delactiontype", "delstatustype", "delreasontype", "delret"]
+    client.require_columns("crsp.stkdelists", set(fields))
+    raw = client.query(f"""SELECT {', '.join(fields)} FROM crsp.stkdelists
+        WHERE permno IN %(permnos)s ORDER BY permno, delistingdt""",
+        {"permnos": tuple(sorted(members["permno"].unique().tolist()))})
+    if raw.empty:
+        raw = pd.DataFrame(columns=fields + ["ticker"])
+    else:
+        raw = _identifiers(raw)
+        if raw.duplicated("ticker").any():
+            raise RuntimeError("CRSP has multiple delisting events for a PERMNO; the single-event terminal-value policy cannot represent them safely.")
+    selected = ["ticker", "permno"] + (["symbol"] if "symbol" in members else [])
+    out = members[selected].merge(raw.drop(columns="permno"), on="ticker", how="left", validate="one_to_one")
+    out["delistingdt"] = pd.to_datetime(out["delistingdt"], errors="coerce").dt.normalize()
+    out["delisted_utc"] = out["delistingdt"] + pd.Timedelta(days=1)
+    out["delret"] = pd.to_numeric(out["delret"], errors="coerce")
+    out["delisting_source"] = np.where(out["delisted_utc"].notna(), "crsp.stkdelists.delistingdt_plus_one_day", "")
     out["source"] = SOURCE
     return out.sort_values("ticker").reset_index(drop=True)
 
 
 def download_daily_bars(client: WRDSClient, membership: pd.DataFrame, start: Any, end: Any) -> pd.DataFrame:
-    """Fetch all bars for the historical issues, also outside NASDAQ intervals.
+    """Fetch CIZ bars including post-NASDAQ-exit prices for existing holdings.
 
-    Retaining post-exit prices supports valuation of existing holdings. Membership
-    masks must be applied by callers when constructing the investable universe.
+    CIZ terminal-return rows (DlyDelFlg=Y) are deliberately excluded: terminal
+    values are applied separately using stkdelists.delret and including their
+    returns here would double count. The last ordinary exchange close is retained.
     """
     first, last = _dates(start, end)
     members = _members(membership)
     if members.empty:
         return pd.DataFrame()
-    client.require_columns("comp.sec_dprc", {"gvkey", "iid", "datadate", "prcod", "prchd", "prcld", "prccd", "ajexdi", "cshtrd", "cshoc", "curcdd", "qunit", "adrrc"})
-    client.require_columns("comp.sec_dtrt", {"gvkey", "iid", "datadate", "trfd"})
-    client.require_columns("comp.security", {"gvkey", "iid", "tpci"})
+    fields = ["dlyopen", "dlyhigh", "dlylow", "dlyprc", "dlyvol", "dlycap", "dlyret", "dlydelflg"]
+    client.require_columns("crsp.stkdlysecuritydata", {"permno", "dlycaldt", *fields})
+    client.require_columns("crsp.stkdlycumulativeadjfactor", {"permno", "dlycaldt", "dlyshrout", "dlycumfacpr", "dlycumfacshr"})
     frames = []
-    # Bound each request so a full NASDAQ history does not require one enormous
-    # SQL IN tuple or an unbounded WRDS cursor.
-    keys = sorted(members["gvkey"].unique())
+    keys = sorted(members["permno"].unique().tolist())
     for offset in range(0, len(keys), 250):
-        raw = client.query("""SELECT p.gvkey, p.iid, p.datadate AS date,
-                p.prcod, p.prchd, p.prcld, p.prccd, p.ajexdi, p.cshtrd,
-                p.cshoc, p.qunit, p.curcdd, p.adrrc, s.tpci, t.trfd
-            FROM comp.sec_dprc p
-            LEFT JOIN comp.security s ON s.gvkey = p.gvkey AND s.iid = p.iid
-            LEFT JOIN comp.sec_dtrt t ON t.gvkey = p.gvkey AND t.iid = p.iid AND t.datadate = p.datadate
-            WHERE p.gvkey IN %(gvkeys)s AND p.datadate BETWEEN %(start)s AND %(end)s
-              AND p.curcdd = 'USD'
-            ORDER BY p.gvkey, p.iid, p.datadate""",
-            {"gvkeys": tuple(keys[offset:offset + 250]), "start": first.date().isoformat(), "end": last.date().isoformat()})
+        raw = client.query(f"""SELECT p.permno, p.dlycaldt AS date,
+                {', '.join('p.' + field for field in fields)},
+                a.dlyshrout, a.dlycumfacpr, a.dlycumfacshr
+            FROM crsp.stkdlysecuritydata p
+            LEFT JOIN crsp.stkdlycumulativeadjfactor a
+              ON a.permno = p.permno AND a.dlycaldt = p.dlycaldt
+            WHERE p.permno IN %(permnos)s AND p.dlycaldt BETWEEN %(start)s AND %(end)s
+              AND p.dlydelflg = 'N'
+            ORDER BY p.permno, p.dlycaldt""",
+            {"permnos": tuple(keys[offset:offset + 250]), "start": first.date().isoformat(), "end": last.date().isoformat()})
         if not raw.empty:
             frames.append(raw)
     if not frames:
-        raise RuntimeError("No USD daily bars returned by Compustat WRDS.")
+        raise RuntimeError("No ordinary daily bars returned by CRSP WRDS.")
     out = _identifiers(pd.concat(frames, ignore_index=True))
-    out = out.loc[out["ticker"].isin(members["ticker"])].copy()
+    out = out.loc[out["ticker"].isin(members["ticker"]) & out["dlydelflg"].eq("N")].copy()
     out["date"] = pd.to_datetime(out["date"], errors="coerce").dt.normalize()
     if out["date"].isna().any() or out.duplicated(["ticker", "date"]).any():
-        raise RuntimeError("Compustat prices have invalid dates or duplicate issue/date rows.")
-    numeric = ["prcod", "prchd", "prcld", "prccd", "ajexdi", "cshtrd", "cshoc", "qunit", "trfd", "adrrc"]
-    out[numeric] = out[numeric].apply(pd.to_numeric, errors="coerce")
-    adjustment = out["ajexdi"].where(out["ajexdi"].gt(0))
-    quotation = out["qunit"].where(out["qunit"].gt(0))
-    for name, source in [("open", "prcod"), ("high", "prchd"), ("low", "prcld"), ("close", "prccd")]:
-        out[f"raw_{name}"] = out[source].where(out[source].gt(0)) / quotation
-        out[name] = out[f"raw_{name}"] / adjustment
+        raise RuntimeError("CRSP prices have invalid dates or duplicate PERMNO/date rows.")
+    out = out.sort_values(["ticker", "date"]).reset_index(drop=True)
+    numeric = [field for field in fields if field != "dlydelflg"] + ["dlyshrout", "dlycumfacpr", "dlycumfacshr"]
+    # WRDS can return pandas nullable Float64 columns. Normalize missing values
+    # to NumPy NaN before arithmetic and assignment into the float64 output.
+    out[numeric] = out[numeric].apply(pd.to_numeric, errors="coerce").astype("float64")
+    price_factor = out["dlycumfacpr"].where(out["dlycumfacpr"].gt(0))
+    share_factor = out["dlycumfacshr"].where(out["dlycumfacshr"].gt(0))
+    # Missing factors stay unknown; never substitute 1 and silently mix raw and
+    # adjusted prices. CIZ uses positive prices plus flags, unlike legacy SIZ.
+    for name, source in [("open", "dlyopen"), ("high", "dlyhigh"), ("low", "dlylow"), ("close", "dlyprc")]:
+        out[f"raw_{name}"] = out[source].where(out[source].gt(0))
+        out[name] = out[f"raw_{name}"] / price_factor
     out["adj_close"] = out["close"]
-    out["total_return_close"] = out["close"] * out["trfd"].where(out["trfd"].gt(0))
-    out["raw_volume"] = out["cshtrd"].where(out["cshtrd"].ge(0))
-    out["volume"] = out["raw_volume"] * adjustment
-    # CSHOC refers to underlying shares for depositary receipts (TPCI F/S).
-    # Missing ADR ratios remain unknown for receipts or unknown issue types.
-    issue_type = out["tpci"].astype("string").str.strip().str.upper()
-    known_non_receipt = issue_type.notna() & issue_type.ne("") & ~issue_type.isin(["F", "S"])
-    adr_ratio = out["adrrc"].where(out["adrrc"].gt(0))
-    adr_ratio = adr_ratio.mask(out["adrrc"].isna() & known_non_receipt, 1.0)
-    out["shares_outstanding"] = out["cshoc"].where(out["cshoc"].gt(0)) / adr_ratio
-    out["market_cap"] = out["raw_close"] * out["shares_outstanding"]
+    out["raw_volume"] = out["dlyvol"].where(out["dlyvol"].ge(0))
+    out["volume"] = out["raw_volume"] * share_factor
+    out["shares_outstanding"] = out["dlyshrout"].where(out["dlyshrout"].gt(0)) * 1_000.0
+    out["market_cap"] = out["dlycap"].where(out["dlycap"].gt(0)) * 1_000.0
     out["dollar_volume"] = out["raw_close"] * out["raw_volume"]
+    out["crsp_return"] = out["dlyret"].where(out["dlyret"].ge(-1))
+    out["total_return_close"] = np.nan
+    for _, group in out.groupby("ticker", sort=False):
+        returns = 1.0 + group["crsp_return"]
+        returns.iloc[0] = 1.0  # Anchor to the first observed adjusted price.
+        out.loc[group.index, "total_return_close"] = group["close"].iloc[0] * returns.cumprod(skipna=False)
     out["source"] = SOURCE
-    keep = ["date", "ticker", "gvkey", "iid", "open", "high", "low", "close", "adj_close", "total_return_close",
-            "volume", "raw_open", "raw_high", "raw_low", "raw_close", "raw_volume", "shares_outstanding", "market_cap", "dollar_volume", "ajexdi", "adrrc", "source"]
+    keep = ["date", "ticker", "permno", "open", "high", "low", "close", "adj_close", "total_return_close",
+            "volume", "raw_open", "raw_high", "raw_low", "raw_close", "raw_volume", "shares_outstanding",
+            "market_cap", "dollar_volume", "dlycumfacpr", "dlycumfacshr", "crsp_return", "dlydelflg", "source"]
     return out[keep].sort_values(["date", "ticker"]).reset_index(drop=True)
+
+
+def _download_ccm_links(client: WRDSClient, members: pd.DataFrame, start: pd.Timestamp,
+                        end: pd.Timestamp) -> pd.DataFrame:
+    """Effective primary LC/LU links; merge same-company intervals, reject ambiguity."""
+    fields = {"gvkey", "lpermno", "linkdt", "linkenddt", "linktype", "linkprim"}
+    client.require_columns("crsp.ccmxpf_lnkhist", fields)
+    raw = client.query("""SELECT gvkey, lpermno AS permno,
+            linkdt AS link_start_date, linkenddt AS link_end_date
+        FROM crsp.ccmxpf_lnkhist
+        WHERE lpermno IN %(permnos)s AND linktype IN ('LC', 'LU') AND linkprim IN ('P', 'C')
+          AND (linkdt IS NULL OR linkdt <= %(end)s)
+          AND (linkenddt IS NULL OR linkenddt >= %(start)s)
+        ORDER BY lpermno, gvkey, linkdt""",
+        {"permnos": tuple(sorted(members["permno"].unique().tolist())),
+         "start": start.date().isoformat(), "end": end.date().isoformat()})
+    if raw.empty:
+        return pd.DataFrame()
+    raw = _identifiers(raw)
+    raw = raw.loc[raw["ticker"].isin(members["ticker"])].copy()
+    if raw["gvkey"].isna().any():
+        raise RuntimeError("CCM links have missing GVKEY identifiers.")
+    raw["gvkey"] = raw["gvkey"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True).str.zfill(6)
+    if not raw["gvkey"].str.fullmatch(r"[0-9]{6}").all():
+        raise RuntimeError("CCM links have malformed GVKEY identifiers.")
+    for column in ("link_start_date", "link_end_date"):
+        parsed = pd.to_datetime(raw[column], errors="coerce").dt.normalize()
+        if (raw[column].notna() & parsed.isna()).any():
+            raise RuntimeError("CCM links have malformed effective dates.")
+        raw[column] = parsed
+    if (raw["link_start_date"] > raw["link_end_date"]).any():
+        raise RuntimeError("CCM links have inverted effective intervals.")
+    earliest, latest = pd.Timestamp("1900-01-01"), pd.Timestamp("2262-04-11")
+    raw["_start"] = raw["link_start_date"].fillna(earliest)
+    raw["_end"] = raw["link_end_date"].fillna(latest)
+    merged = []
+    for (ticker, gvkey), group in raw.groupby(["ticker", "gvkey"], sort=False):
+        current = None
+        for row in group.sort_values("_start").to_dict("records"):
+            adjacent_end = current["_end"] + pd.Timedelta(days=int(current["_end"] < latest)) if current else None
+            if current is not None and row["_start"] <= adjacent_end:
+                current["_end"] = max(current["_end"], row["_end"])
+            else:
+                if current is not None:
+                    merged.append(current)
+                current = {"ticker": ticker, "gvkey": gvkey, "_start": row["_start"], "_end": row["_end"]}
+        if current is not None:
+            merged.append(current)
+    links = pd.DataFrame(merged)
+    if links.empty:
+        return links
+    for _, group in links.sort_values(["ticker", "_start"]).groupby("ticker", sort=False):
+        if (group["_start"].iloc[1:].to_numpy() <= group["_end"].cummax().iloc[:-1].to_numpy()).any():
+            raise RuntimeError("CCM has overlapping links to different companies for a PERMNO; refusing an ambiguous fundamentals mapping.")
+    links["link_start_date"] = links["_start"].mask(links["_start"].eq(earliest))
+    links["link_end_date"] = links["_end"].mask(links["_end"].eq(latest))
+    return links.drop(columns=["_start", "_end"])
+
+
+def _download_historical_cusip_links(client: WRDSClient, members: pd.DataFrame,
+                                    start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
+    """Build independent issue-level links from date-valid historical CUSIPs.
+
+    This uses neither CCM nor present-day ticker/CUSIP inference. Source rows
+    and candidate decisions remain in ``client.link_audit`` for inspection.
+    Primary-issue history is evidence only: the all-security universe is not
+    restricted to one share class, and primary status cannot resolve ambiguity.
+    """
+    from .historical_links import build_historical_cusip_links
+
+    client.require_columns("crsp.stksecurityinfohist", {
+        "permno", "cusip", "secinfostartdt", "secinfoenddt",
+    })
+    client.require_columns("comp.sec_idhist", {
+        "gvkey", "iid", "item", "itemvalue", "efffrom", "effthru",
+    })
+    params = {"permnos": tuple(sorted(members["permno"].unique().tolist())),
+              "start": start.date().isoformat(), "end": end.date().isoformat()}
+    crsp = client.query("""SELECT permno, cusip,
+            secinfostartdt::text AS from_date, secinfoenddt::text AS thru_date
+        FROM crsp.stksecurityinfohist
+        WHERE permno IN %(permnos)s AND secinfostartdt <= %(end)s
+          AND (secinfoenddt IS NULL OR secinfoenddt >= %(start)s)
+        ORDER BY permno, secinfostartdt""", params)
+    # CRSP's CUSIP field is historical, unlike hdrcusip (current header ID).
+    cusips = crsp.get("cusip", pd.Series(dtype=str)).dropna().astype(str).str.strip().str.upper()
+    cusips = tuple(sorted(cusips.loc[cusips.str.fullmatch(r"[0-9A-Z*@#]{8}")].unique()))
+    comp_columns = ["gvkey", "iid", "cusip", "from_date", "thru_date"]
+    comp = pd.DataFrame(columns=comp_columns)
+    if cusips:
+        comp = client.query("""SELECT gvkey, iid, itemvalue AS cusip,
+                efffrom::text AS from_date, effthru::text AS thru_date
+            FROM comp.sec_idhist
+            WHERE item = 'CUSIP' AND LEFT(UPPER(TRIM(itemvalue)), 8) IN %(cusips)s
+              AND efffrom <= %(end)s AND (effthru IS NULL OR effthru >= %(start)s)
+            ORDER BY gvkey, iid, efffrom""",
+            {"cusips": cusips, "start": params["start"], "end": params["end"]})
+    links, candidates = build_historical_cusip_links(crsp, comp, start, end)
+    primary = pd.DataFrame(columns=["gvkey", "iid", "primary_iid", "from_date", "thru_date"])
+    if not comp.empty:
+        client.require_columns("comp.sec_history", {
+            "gvkey", "iid", "item", "itemvalue", "effdate", "thrudate",
+        })
+        primary = client.query("""SELECT gvkey, iid, itemvalue AS primary_iid,
+                effdate::text AS from_date, thrudate::text AS thru_date
+            FROM comp.sec_history
+            WHERE item = 'PRIHISTUSA' AND gvkey IN %(gvkeys)s
+              AND effdate <= %(end)s AND (thrudate IS NULL OR thrudate >= %(start)s)
+            ORDER BY gvkey, effdate, iid""",
+            {"gvkeys": tuple(sorted(comp["gvkey"].astype(str).unique())),
+             "start": params["start"], "end": params["end"]})
+    audit_links = links.copy()
+    audit_links["match_method"] = "historical_cusip8_date_overlap"
+    client.link_audit = {
+        "summary": {
+            "method": "historical_cusip", "version": 1,
+            "description": "Independent issue-level historical CUSIP8 matches with overlapping effective dates; not the licensed CCM link table.",
+            "primary_policy": "No primary-issue filter; primary history saved for review. Ambiguous companies are excluded, never resolved by primary status.",
+            "tables": ["crsp.stksecurityinfohist", "comp.sec_idhist", "comp.sec_history"],
+            "reference": "https://wrds-www.wharton.upenn.edu/pages/wrds-research/database-linking-matrix/using-compustat-historical-identifier-notebook/",
+            "start": params["start"], "end": params["end"],
+            "n_universe_securities": int(members["ticker"].nunique()),
+            "n_linked_securities": int(links["ticker"].nunique()) if not links.empty else 0,
+            "n_linked_companies": int(links["gvkey"].nunique()) if not links.empty else 0,
+            "n_link_intervals": len(links),
+            "candidate_status_counts": candidates["status"].value_counts().to_dict() if "status" in candidates else {},
+            "invalid_crsp_cusip_rows": int(candidates.attrs.get("invalid_crsp_cusip_rows", 0)),
+            "invalid_compustat_cusip_rows": int(candidates.attrs.get("invalid_compustat_cusip_rows", 0)),
+        },
+        "links": audit_links,
+        "candidates": candidates,
+        "crsp_history": crsp,
+        "compustat_history": comp,
+        "primary_history": primary,
+    }
+    return links
 
 
 def download_fundamentals(client: WRDSClient, membership: pd.DataFrame, start: Any, end: Any,
@@ -368,7 +511,18 @@ def download_fundamentals(client: WRDSClient, membership: pd.DataFrame, start: A
     members = _members(membership)
     if members.empty:
         return pd.DataFrame()
-    fields = ["gvkey", "datadate", "rdq", "fyearq", "fqtr", "atq", "actq", "ltq", "lctq", "seqq", "ceqq",
+    method = getattr(client, "fundamentals_link_method", "historical_cusip")
+    if method == "historical_cusip":
+        links = _download_historical_cusip_links(client, members, first - pd.DateOffset(years=2), last)
+    elif method == "ccm":
+        links = _download_ccm_links(client, members, first - pd.DateOffset(years=2), last)
+        client.link_audit = {"summary": {"method": "ccm", "n_link_intervals": len(links)},
+                             "links": links.copy()}
+    else:
+        raise ValueError("Unknown fundamentals link method")
+    if links.empty:
+        return pd.DataFrame()
+    fields = ["gvkey", "datadate", "rdq", "fyearq", "fqtr", "fyr", "atq", "actq", "ltq", "lctq", "seqq", "ceqq",
               "dlttq", "dlcq", "cheq", "saleq", "revtq", "cogsq", "oiadpq", "niq", "epspxq", "epsfxq", "cshprq", "cshfdq", "oancfy", "capxy"]
     client.require_columns("comp.fundq", set(fields) | {"indfmt", "datafmt", "popsrc", "consol", "curcdq"})
     # Prior quarters are needed both for TTM warm-up and fiscal YTD differences.
@@ -378,24 +532,36 @@ def download_fundamentals(client: WRDSClient, membership: pd.DataFrame, start: A
           AND indfmt = 'INDL' AND datafmt = 'STD' AND popsrc = 'D' AND consol = 'C'
           AND curcdq = 'USD'
         ORDER BY gvkey, datadate""",
-        {"gvkeys": tuple(sorted(members["gvkey"].unique())), "start": query_start.date().isoformat(), "end": last.date().isoformat()})
+        {"gvkeys": tuple(sorted(links["gvkey"].unique())), "start": query_start.date().isoformat(), "end": last.date().isoformat()})
     if raw.empty:
         return pd.DataFrame()
-    raw["gvkey"] = raw["gvkey"].astype(str).str.zfill(6)
+    raw["gvkey"] = raw["gvkey"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True).str.zfill(6)
     raw["datadate"] = pd.to_datetime(raw["datadate"], errors="coerce").dt.normalize()
     raw["rdq"] = pd.to_datetime(raw["rdq"], errors="coerce").dt.normalize()
-    if raw.duplicated(["gvkey", "datadate"]).any():
-        raise RuntimeError("Compustat FUNDQ contains ambiguous duplicate company/quarter rows.")
     numeric = [field for field in fields if field not in {"gvkey", "datadate", "rdq"}]
-    raw[numeric] = raw[numeric].apply(pd.to_numeric, errors="coerce")
+    raw[numeric] = raw[numeric].apply(pd.to_numeric, errors="coerce").astype("float64")
     valid_rdq = raw["rdq"].notna() & raw["rdq"].ge(raw["datadate"])
     raw["available_date"] = (raw["rdq"] + pd.Timedelta(days=1)).where(valid_rdq, raw["datadate"] + pd.Timedelta(days=lag_days))
     raw["availability_source"] = np.where(valid_rdq, "compustat_rdq_plus_one_day", "end_date_plus_lag")
-    raw = raw.loc[raw["available_date"].le(last) & raw["fqtr"].isin([1, 2, 3, 4])].sort_values(["gvkey", "datadate"]).copy()
-    groups = raw.groupby(["gvkey", "fyearq"], sort=False)
+    from .fundq_quality import quarantine_fundq_duplicates
+
+    raw, financial_audit = quarantine_fundq_duplicates(raw, lag_days=lag_days)
+    client.link_audit["fundq_quality"] = financial_audit
+    ambiguous = raw["fundq_ambiguous"].fillna(False).astype(bool)
+    client.link_audit["summary"].update({
+        "n_ambiguous_financial_quarters": int(ambiguous.sum()),
+        "n_companies_with_ambiguous_financial_quarters": int(raw.loc[ambiguous, "gvkey"].nunique()),
+        "financial_duplicate_policy": "Identical copies collapse; competing company-quarter records become dated missing-value barriers, with all originals audited. YTD differences are kept within GVKEY, fiscal year and fiscal year-end month (FYR).",
+    })
+    raw = raw.loc[raw["available_date"].le(last) & (raw["fqtr"].isin([1, 2, 3, 4]) | ambiguous)].sort_values(["gvkey", "datadate"]).copy()
+    # FYR separates parallel fiscal calendars after fiscal-year-end changes.
+    # WRDS QUARTERIZE uses GVKEY + FYR to identify the cash-flow series.
+    groups = raw.groupby(["gvkey", "fyearq", "fyr"], sort=False)
     previous_quarter = groups["fqtr"].shift()
     previous_availability = groups["available_date"].shift()
     adjacent_known = (previous_quarter == raw["fqtr"] - 1) & (previous_availability <= raw["available_date"])
+    last_ambiguous_period = raw["datadate"].where(raw["fundq_ambiguous"]).groupby(raw["gvkey"]).ffill()
+    adjacent_known &= last_ambiguous_period.isna() | groups["datadate"].shift().gt(last_ambiguous_period)
     for source, dest in [("oancfy", "operating_cash_flow"), ("capxy", "capex")]:
         quarterly = (raw[source] - groups[source].shift()).where(adjacent_known)
         raw[dest] = quarterly.where(raw["fqtr"].ne(1), raw[source]) * 1_000_000.0
@@ -406,8 +572,9 @@ def download_fundamentals(client: WRDSClient, membership: pd.DataFrame, start: A
     out["filing_date"] = pd.NaT  # RDQ is an earnings report date, not a filing timestamp.
     out["available_date"] = raw["available_date"]
     out["availability_source"] = raw["availability_source"]
+    out["fundq_ambiguous"] = raw["fundq_ambiguous"]
     out["timeframe"] = "quarterly"
-    out["fiscal_period"] = "Q" + raw["fqtr"].astype(int).astype(str)
+    out["fiscal_period"] = "Q" + raw["fqtr"].astype("Int64").astype("string")
     out["fiscal_year"] = raw["fyearq"]
     mapping = {"assets": "atq", "current_assets": "actq", "liabilities": "ltq", "current_liabilities": "lctq", "cash": "cheq",
                "cost_of_revenue": "cogsq", "operating_income": "oiadpq", "net_income": "niq", "shares_basic": "cshprq", "shares_diluted": "cshfdq"}
@@ -422,9 +589,20 @@ def download_fundamentals(client: WRDSClient, membership: pd.DataFrame, start: A
     out["operating_cash_flow"] = raw["operating_cash_flow"]
     out["capex"] = raw["capex"]
     out["free_cash_flow"] = out["operating_cash_flow"] - out["capex"].abs()
-    out = out.merge(members[["gvkey", "ticker"]], on="gvkey", how="inner", validate="many_to_many").drop(columns="gvkey")
-    # Keep numeric fields only besides the existing fundamental metadata contract.
-    # Source provenance lives in attrs and caller cache metadata, avoiding string factors.
+    out = out.merge(links, on="gvkey", how="inner", validate="many_to_many")
+    # An already public statement seeds a newly effective link on its start
+    # date. Never backfill a company into PERMNO dates before its valid link.
+    out["available_date"] = out[["available_date", "link_start_date"]].max(axis=1)
+    out = out.loc[out["available_date"].le(last) &
+                  (out["link_end_date"].isna() | out["available_date"].le(out["link_end_date"]))].copy()
+    # Link metadata is consumed by TTM grouping and daily expiry masking.
+    # Provenance attrs avoid adding a string-valued factor.
     out.attrs["source"] = SOURCE
+    out.attrs["fundamentals_link_method"] = method
     out.attrs["restatement_policy"] = "current_standardized_history_not_as_reported_vintages"
+    client.link_audit["summary"].update({
+        "n_linked_financial_rows": int(len(out)),
+        "n_securities_with_financials": int(out["ticker"].nunique()),
+        "n_companies_with_financials": int(out["gvkey"].nunique()),
+    })
     return out.sort_values(["ticker", "available_date", "end_date"]).reset_index(drop=True)

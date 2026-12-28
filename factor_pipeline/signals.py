@@ -9,12 +9,16 @@ def predict_factor_returns(
     lookback: int = 20,
     ewma_halflife: float = 20.0,
     min_periods: int = 5,
+    label_delay_sessions: int = 1,
 ) -> np.ndarray:
     """Build point-in-time predictions of factor returns.
 
     f[t] is the realized factor return estimated from X[t] and forward return r[t].
     Therefore f[t] is not available when forming a position at date t.
-    This function predicts f_pred[t] using only f[:t].
+    A coefficient f[s] becomes observable at signal close s + label_delay_sessions.
+    This function uses f[:t - label_delay_sessions + 1]. Close-to-close
+    one-session labels require delay 1; next-open to following-open labels
+    require delay 2. Unknown terminal-label availability must be masked at fit.
 
     Supported methods:
     - latest: f_pred[t] = most recent finite f before t
@@ -32,6 +36,8 @@ def predict_factor_returns(
         raise ValueError("min_periods must be positive")
     if ewma_halflife <= 0:
         raise ValueError("ewma_halflife must be positive")
+    if isinstance(label_delay_sessions, (bool, np.bool_)) or not isinstance(label_delay_sessions, (int, np.integer)) or label_delay_sessions < 1:
+        raise ValueError("label_delay_sessions must be a positive integer")
 
     method = method.lower()
     T, K = f.shape
@@ -46,7 +52,7 @@ def predict_factor_returns(
         raise ValueError(f"unknown method: {method}")
 
     for t in range(T):
-        hist = f[:t]
+        hist = f[:max(0, t - label_delay_sessions + 1)]
         if hist.size == 0 or not np.isfinite(hist).any():
             continue
 
@@ -83,7 +89,7 @@ def predict_factor_returns(
 
 
 def make_scores(X: np.ndarray, f_pred: np.ndarray, tradable_mask: np.ndarray | None = None) -> np.ndarray:
-    """Compute stock-level scores score[t,n] = X[t,n,:] @ f_pred[t,:]."""
+    """Compute style-only scores X[t,n,:] @ forecast slopes, without a market intercept."""
     X = np.asarray(X, dtype=float)
     f_pred = np.asarray(f_pred, dtype=float)
     if X.ndim != 3:

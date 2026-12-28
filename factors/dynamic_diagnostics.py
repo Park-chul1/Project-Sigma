@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
@@ -23,6 +25,7 @@ def dynamic_factor_diagnostics(
     lookback: int,
     warning_q: float,
     break_q: float,
+    output_dir: str | Path = "data/processed_dynamic_crsp",
 ) -> dict:
     """Generate diagnostics summary for dynamic factor estimation."""
 
@@ -129,17 +132,17 @@ def dynamic_factor_diagnostics(
         "top_innovation_spikes": top_spikes,
         "recent_regime_events": recent_events,
         "warnings": warnings,
-        "saved_files": [
-            "data/processed/factor_returns_ols.csv",
-            "data/processed/factor_returns_kalman.csv",
-            "data/processed/factor_returns_blend.csv",
-            "data/processed/innovation_scores.csv",
-            "data/processed/innovation_norm.csv",
-            "data/processed/regime_states.csv",
-            "data/processed/regime_thresholds.csv",
-            "data/processed/blend_alpha_ols.csv",
-            "data/processed/dynamic_factor_summary.json",
-        ],
+        "saved_files": [str(Path(output_dir) / name) for name in (
+            "factor_returns_ols.csv",
+            "factor_returns_kalman.csv",
+            "factor_returns_blend.csv",
+            "innovation_scores.csv",
+            "innovation_norm.csv",
+            "regime_states.csv",
+            "regime_thresholds.csv",
+            "blend_alpha_ols.csv",
+            "dynamic_factor_summary.json",
+        )],
     }
 
 

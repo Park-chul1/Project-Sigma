@@ -9,8 +9,9 @@ class PipelineConfig:
     start: str = "2019-01-01"
     end: str = "2024-12-31"
     wrds_username: str | None = None
-    out_dir: Path = Path("data/processed_wrds")
-    cache_dir: Path = Path("data/cache_wrds")
+    fundamentals_link_method: str = "historical_cusip"
+    out_dir: Path = Path("data/processed_crsp")
+    cache_dir: Path = Path("data/cache_crsp")
     min_names: int = 30
     ridge: float = 1e-4
     forward_horizon: int = 1

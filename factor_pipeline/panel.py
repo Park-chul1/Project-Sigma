@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 
 FIELDS = ["open", "high", "low", "close", "adj_close", "volume", "vwap", "transactions", "market_cap", "raw_open", "raw_close", "raw_volume"]
-DELISTING_RECOVERY_FRACTION = 0.5
+TERMINAL_VALUE_POLICY = "crsp_delret_from_last_exchange_close"
 
 
 def delisting_dates(ticker_metadata: pd.DataFrame | None, tickers: list[str]) -> pd.Series:
@@ -22,9 +22,52 @@ def delisting_dates(ticker_metadata: pd.DataFrame | None, tickers: list[str]) ->
     return values.dt.tz_convert(None).dt.normalize().reindex(tickers)
 
 
+def corporate_action_values(close: pd.DataFrame, ticker_metadata: pd.DataFrame | None) -> pd.DataFrame:
+    """Value a terminated security once using the CRSP delisting return.
+
+    ``delret`` is measured from the final exchange close on ``delistingdt``.
+    CIZ DlyDelFlg=Y rows must be excluded upstream. The resulting mark includes
+    CRSP's cash/noncash terminal distribution value; it is NOT evidence of a
+    cash payment or a tradable fill at the exclusive termination boundary.
+    Missing outcomes/bases remain unresolved, never a zero/50% recovery.
+    """
+    columns = ["ticker", "event_date", "basis_date", "delret", "basis_price",
+               "terminal_value", "status", "delactiontype", "delstatustype",
+               "delreasontype", "payment_date_known"]
+    events = delisting_dates(ticker_metadata, list(close.columns))
+    if not events.notna().any():
+        return pd.DataFrame(columns=columns)
+    meta = ticker_metadata.copy()
+    meta["ticker"] = meta["ticker"].astype(str)
+    meta = meta.set_index("ticker")
+    rows = []
+    dates = pd.DatetimeIndex(close.index).normalize()
+    for ticker, event in events.dropna().items():
+        row = meta.loc[ticker]
+        basis_date = pd.to_datetime(row.get("delistingdt"), errors="coerce", utc=True)
+        basis_date = basis_date.tz_convert(None).normalize() if pd.notna(basis_date) else pd.NaT
+        ret = pd.to_numeric(row.get("delret"), errors="coerce")
+        basis = float(close.loc[basis_date, ticker]) if basis_date in dates else np.nan
+        status = "priced"
+        if pd.isna(basis_date) or event != basis_date + pd.Timedelta(days=1):
+            status = "unresolved_event_date"
+        elif not np.isfinite(ret) or ret < -1:
+            status = "unresolved_delret"
+        elif not np.isfinite(basis) or basis <= 0:
+            status = "unresolved_final_exchange_close"
+        rows.append({"ticker": ticker, "event_date": event, "basis_date": basis_date,
+                     "delret": ret, "basis_price": basis,
+                     "terminal_value": basis * (1 + ret) if status == "priced" else np.nan,
+                     "status": status, "payment_date_known": False,
+                     **{key: row.get(key) for key in ["delactiontype", "delstatustype", "delreasontype"]}})
+    return pd.DataFrame(rows, columns=columns)
+
+
 def bars_long_to_panel(bars: pd.DataFrame, tickers: list[str] | None = None) -> dict[str, pd.DataFrame]:
     if bars.empty:
         raise ValueError("bars is empty")
+    if "dlydelflg" in bars and bars["dlydelflg"].ne("N").any():
+        raise ValueError("Terminal-value accounting requires only ordinary CIZ rows (DlyDelFlg=N); terminal rows would double count")
     bars = bars.copy()
     bars["date"] = pd.to_datetime(bars["date"]).dt.normalize()
     if tickers is None:
@@ -92,19 +135,16 @@ def compute_forward_returns(
     dates = pd.DatetimeIndex(prices.index).normalize()
     if not dates.is_monotonic_increasing or dates.has_duplicates:
         raise ValueError("Price dates must be strictly increasing")
-    events = delisting_dates(ticker_metadata, list(prices.columns))
-    for ticker, event in events.dropna().items():
+    audit = corporate_action_values(prices, ticker_metadata)
+    for row in audit.itertuples(index=False):
+        ticker, event = row.ticker, row.event_date
         # All horizons crossing a known event settle once, even if stale quotes
         # happen to remain in the source after the security ceased trading.
         returns.loc[dates >= event, ticker] = np.nan
-        before = prices.loc[dates < event, ticker].dropna()
-        if before.empty:
-            continue
-        recovery = DELISTING_RECOVERY_FRACTION * float(before.iloc[-1])
         if horizon < len(dates):
             starts = np.flatnonzero((dates[:-horizon] < event) & (dates[horizon:] >= event))
             column = prices.columns.get_loc(ticker)
-            returns.iloc[starts, column] = recovery / prices.iloc[starts, column] - 1.0
+            returns.iloc[starts, column] = row.terminal_value / prices.iloc[starts, column] - 1.0
             settlements.iloc[starts, column] = True
     if max_abs_return is not None:
         if max_abs_return <= 0:

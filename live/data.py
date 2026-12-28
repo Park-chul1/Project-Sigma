@@ -43,8 +43,8 @@ class FetchResult:
     asof_time: pd.Timestamp
 
 
-class CompustatDailyProvider:
-    """Compustat security daily prices accessed exclusively through WRDS."""
+class CRSPDailyProvider:
+    """CRSP security daily prices accessed exclusively through WRDS."""
 
     def __init__(self, config: LiveConfig):
         config.validate()
@@ -53,6 +53,7 @@ class CompustatDailyProvider:
             wrds_username=config.WRDS_USERNAME,
             cache_dir=config.WRDS_CACHE_PATH,
             use_cache=True,
+            fundamentals_link_method=config.WRDS_FUNDAMENTALS_LINK_METHOD,
         )
 
     def _fetch(self, universe: list[str], start: pd.Timestamp, end: pd.Timestamp) -> FetchResult:
@@ -64,7 +65,7 @@ class CompustatDailyProvider:
             raise RuntimeError("WRDS returned no NASDAQ membership for the requested daily data window")
         bars = normalize_bars(download_daily_bars(self.client, membership, start.date().isoformat(), end.date().isoformat()))
         if bars.empty:
-            raise RuntimeError("WRDS returned no Compustat daily bars; verify data coverage and WRDS access")
+            raise RuntimeError("WRDS returned no CRSP daily bars; verify data coverage and WRDS access")
         validate_wrds_source(bars, "live daily bars")
         return FetchResult(bars, time.perf_counter() - started, len(universe), int(bars["ticker"].nunique()), end)
 
@@ -95,13 +96,13 @@ class CachedOnlyProvider:
         return FetchResult(bars, time.perf_counter() - started, len(universe), int(bars["ticker"].nunique()), end)
 
 
-def make_provider(config: LiveConfig) -> CompustatDailyProvider | CachedOnlyProvider:
+def make_provider(config: LiveConfig) -> CRSPDailyProvider | CachedOnlyProvider:
     config.validate()
     if config.DATA_PROVIDER.lower() == "wrds":
-        return CompustatDailyProvider(config)
+        return CRSPDailyProvider(config)
     if config.DATA_PROVIDER.lower() == "cache":
         return CachedOnlyProvider(config)
-    raise ValueError("DATA_PROVIDER must be wrds or cache; all market data must originate in Compustat WRDS")
+    raise ValueError("DATA_PROVIDER must be wrds or cache; all market data must originate in CRSP WRDS")
 
 
 def normalize_bars(bars: pd.DataFrame) -> pd.DataFrame:
@@ -165,11 +166,13 @@ def load_universe(config: LiveConfig, asof_time=None) -> list[str]:
     validate_wrds_source(metadata, "universe security metadata")
     if not {"ticker", "delisted_utc"}.issubset(metadata):
         raise ValueError("WRDS security metadata must contain ticker and delisted_utc")
+    metadata["ticker"] = metadata["ticker"].astype(str)
     validate_wrds_source(membership, "NASDAQ membership")
     validate_wrds_source(bars, "universe daily bars")
     if "market_cap" not in bars:
         raise ValueError("WRDS daily bars must include market_cap; no alternative ranking is permitted")
     date_column = "date" if "date" in bars else "timestamp"
+    bars["ticker"] = bars["ticker"].astype(str)
     bars["date"] = pd.to_datetime(bars[date_column]).dt.normalize()
     bars = bars[bars["date"].le(asof)]
     if bars.empty:
@@ -194,7 +197,7 @@ def load_universe(config: LiveConfig, asof_time=None) -> list[str]:
 
 
 def load_broker_symbol_map(metadata_path: Path, model_ids: list[str]) -> pd.Series:
-    """Require an unambiguous Compustat identifier to executable symbol mapping."""
+    """Require an unambiguous CRSP PERMNO to executable symbol mapping."""
     path = Path(metadata_path)
     if not path.exists():
         raise FileNotFoundError(f"Missing WRDS security metadata for broker symbol mapping: {path}")
@@ -202,6 +205,7 @@ def load_broker_symbol_map(metadata_path: Path, model_ids: list[str]) -> pd.Seri
     validate_wrds_source(frame, "broker symbol metadata")
     if not {"ticker", "symbol"}.issubset(frame.columns):
         raise ValueError("WRDS metadata must contain ticker (stable security ID) and symbol")
+    frame["ticker"] = frame["ticker"].astype(str)
     selected = frame[frame["ticker"].isin(model_ids)][["ticker", "symbol"]].copy()
     if selected["symbol"].isna().any() or selected["ticker"].duplicated().any():
         raise ValueError("Missing or ambiguous WRDS broker symbol mapping")

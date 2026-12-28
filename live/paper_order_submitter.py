@@ -81,7 +81,7 @@ def _report_execution_inputs(report_dir: Path, model_ids: list[str]) -> tuple[pd
         raise ValueError("Regenerate the WRDS daily report with broker symbols and raw_signal_price")
     selected = frame[frame["ticker"].isin(model_ids)].copy()
     if selected["ticker"].duplicated().any() or selected["symbol"].duplicated().any():
-        raise ValueError("Ambiguous Compustat-to-broker symbol mapping in daily report")
+        raise ValueError("Ambiguous CRSP-to-broker symbol mapping in daily report")
     mapping = selected.set_index("ticker")["symbol"].reindex(model_ids)
     if mapping.isna().any() or mapping.str.strip().eq("").any():
         raise ValueError("Missing broker symbols in WRDS daily report; refusing to submit security IDs")

@@ -15,7 +15,7 @@ from factor_pipeline.diagnostics_ridge import run_estimation_diagnostics
 
 def main():
     # Try to load existing pipeline outputs
-    out_dir = Path("data/processed_clean")
+    out_dir = Path("data/processed_crsp")
     
     if not (out_dir / "X.npy").exists():
         print(f"Error: Pipeline output not found in {out_dir}")

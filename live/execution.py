@@ -11,7 +11,7 @@ def latest_prices_from_bars(bars: pd.DataFrame) -> pd.Series:
     if bars.empty:
         return pd.Series(dtype=float)
     if "raw_close" not in bars:
-        raise ValueError("Broker share sizing requires Compustat raw_close; adjusted close is not an execution price")
+        raise ValueError("Broker share sizing requires CRSP raw_close; adjusted close is not an execution price")
     return bars.drop_duplicates("ticker", keep="last").set_index("ticker")["raw_close"].astype(float)
 
 

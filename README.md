@@ -1,6 +1,6 @@
 # Project Sigma — Cross-Sectional Factor Model Pipeline
 
-Project Sigma is a daily cross-sectional equity factor research pipeline built with Compustat North America data accessed exclusively through WRDS. The universe remains all Compustat-covered NASDAQ securities, including historical inactive issues.
+Project Sigma is a daily cross-sectional equity factor research pipeline using CRSP market data and historically linked Compustat fundamentals, all accessed through WRDS. The universe remains all CRSP-covered NASDAQ securities, including historical inactive issues.
 
 The project constructs factor exposures, estimates daily factor returns with cross-sectional regression, forecasts factor returns from recent history, converts them into stock-level scores, and evaluates long/short portfolios through backtesting and paper execution.
 
@@ -263,6 +263,8 @@ Portfolio controls include:
 
 ## Backtesting Convention
 
+The authorized preliminary WRDS run uses the [idealized 20-day EWMA research protocol](docs/idealized_backtest.md), which records zero-cost assumptions, zero-return placeholders for missing exits, and the work required before interpreting results as achievable trading performance.
+
 The daily workflow is
 
 ```text
@@ -313,21 +315,69 @@ Residuals are defined as
 
 and are used to inspect dates or securities where the factor model explains returns poorly.
 
+## Xv2 research artifacts
+
+The [Xv2 protocol](docs/xv2_research.md) fixes undefined-ratio preprocessing, TTM continuity, dollar-liquidity units, volatility/illiquidity definitions and known multiclass valuation ratios. It keeps a fixed 45-column schema and writes a new model; existing processed arrays remain legacy. Rebuild with `scripts/rebuild_xv2_research.py --source data/processed_crsp --out-dir data/xv2_research` using a new output directory.
+
+The subsequent [joint fitting and timing audit](docs/model_fitting_research.md) centers exposures and targets on the exact regression rows and validates saved-model label availability. The default close target still uses delay 1. Explicit next-open to following-open experiments use delay 2 and preserve the previous X and model outputs. Existing saved coefficients are not automatically replaced, and nine-factor hindsight diagnostics are not silently promoted into the strategy.
+
 ## Data Note
 
-The only market/fundamental data source is **Compustat through WRDS**. The universe remains **NASDAQ**, not S&P 500. Historical exchange intervals in `comp.sec_history` (`EXCHG=14`) determine membership on each date; current active status and current ticker symbols are not used to reconstruct past membership. Model columns use stable `gvkey_iid` security identifiers, while `symbol` is retained for display and broker mapping.
+Market prices, historical NASDAQ membership, permanent security IDs, and delisting events come from **CRSP through WRDS**. The adapter uses current **CIZ** tables: `crsp.stksecurityinfohist`, `crsp.stkdlysecuritydata`, `crsp.stkdlycumulativeadjfactor`, and `crsp.stkdelists`. Legacy CRSP tables stopped updating after December 2024; see the [WRDS CIZ migration guide](https://wrds-www.wharton.upenn.edu/documents/2084/Webinar.pdf) and [CRSP CIZ data guide](https://indexes.morningstar.com/docs/guide/crsp-us-stock-databases-guide-for-flat-file-format-2-0?isRdp=true).
 
-Every signal date excludes the **bottom 20% by observed market capitalization** (`raw close × shares outstanding`). The number removed is rounded up, ties are broken by stable security ID, and missing/nonpositive capitalization is excluded. Ranking uses that date's NASDAQ members before liquidity filters; no full-period or end-of-backtest ranking is used. This rule also applies to shorts and cannot be undone by turnover smoothing.
+The universe remains **NASDAQ**, with historical `primaryexch=Q` intervals determining membership on each date. Model columns retain the existing `ticker` field name but contain **PERMNO strings**, not trading symbols. `symbol` is separate broker/display metadata. No current-active-only filter, S&P 500 restriction, or common-stock-only restriction is introduced.
 
-For a confirmed security termination, recovery is **50% of the last valid pre-event price**, with consistent price adjustment for returns. For example, a final price of $80 settles at $40. The same underlying return is applied to long and short positions. Compustat's `security.dldtei` plus `dlrsni` provides the security-inactivation proxy; it is not an exact exchange delisting feed. An exchange departure, inactive flag, or missing quote alone never triggers this assumption. Ordinary missing execution/exit prices fail explicitly.
+Every signal date still excludes the **bottom 20% by observed market capitalization**. The number removed is rounded up, ties are broken by stable security ID, and missing/nonpositive capitalization is excluded. Ranking uses that date's NASDAQ members before liquidity filters. This rule also applies to shorts and cannot be undone by turnover smoothing.
 
-Prices are split-adjusted daily OHLC, with raw prices retained for order sizing; the model uses split-adjusted price returns. `total_return_close` is also retained when available. Quarterly Compustat financials use announcement availability and conservative lag fallback, with year-to-date cash flows converted to quarterly increments. Standard `fundq` can contain later restatements and is not a vintage/as-reported filing database.
+Daily OHLC are adjusted with CRSP's cumulative price adjustment factor; volume uses the cumulative share adjustment factor. Raw prices and volume are retained for sizing and liquidity. CRSP shares outstanding are converted from thousands to shares. The regression target remains the existing **adjusted-price forward return**, preserving the previous model convention. CRSP total returns are not substituted for this target.
 
-Compustat does not guarantee coverage of every NASDAQ-listed instrument (for example, all ETFs). Historical exchange coverage begins on 1998-04-01. The pipeline refuses earlier ranges and missing required data rather than substituting another source. It requires WRDS access to Compustat security history, security daily prices/returns, and quarterly fundamentals. See the [WRDS historical identifier documentation](https://wrds-www.wharton.upenn.edu/pages/wrds-research/database-linking-matrix/using-compustat-historical-identifier-notebook/) and [Compustat security header fields](https://www.crsp.org/wp-content/uploads/ccm_files/SecurityHeader.html).
+Confirmed CRSP terminal events are valued once from the exact exchange close on `delistingdt` times `(1 + delret)`; `delret=-1` is a valid total loss. CIZ terminal-return rows are excluded to prevent double counting. Missing actual outcomes or exact basis closes remain unresolved and cause active terminal holdings to fail rather than using a fixed recovery. The `delisted_utc` cutoff is the following calendar day, preserving the final ordinary close and blocking later entries. This is retrospective economic valuation, not an actual payout date or cash/stock delivery ledger. Primary rolling factor fitting withholds terminal labels whose information-availability date is unverified, while retaining their values in ex-post targets and position P&L. Existing saved coefficients remain legacy until explicitly rebuilt/selected. See [corporate-action research correction](docs/corporate_action_research.md).
 
-Old provider caches and previous backtest reports are historical artifacts. Rebuild the pipeline into `data/processed_wrds` before using the new backtest or execution flow; legacy artifacts without WRDS provenance, exchange intervals, and daily capitalization are rejected. Rebuilding removes generated target arrays in that output directory so old positions cannot be reused against new factors.
+CRSP does not supply the accounting statements required by the fundamental factors. These remain **Compustat `comp.fundq`**. Select the identifier linking method explicitly:
 
-An inactivation date can lag the final quote. Unresolved quote gaps before that date still stop the execution backtest; they are not silently marked at zero or assigned an early recovery date. The 50% rule applies to return intervals that cross the confirmed event and have a valid entry basis. Forecasts currently require a one-session return horizon.
+- `--fundamentals-link-method historical_cusip` is the project default. It constructs an independent PERMNO-to-GVKEY mapping from exact issue-level CUSIP8 matches between dated CRSP security history and Compustat `comp.sec_idhist`. Only overlapping effective dates are eligible. Ambiguous and unmatched security-days remain unlinked; ticker or issuer-name guesses are not used. `comp.sec_history` primary-security status is retained as audit evidence and does not impose the licensed CCM primary-link filter. This independent mapping is not equivalent to the licensed CCM product.
+- `--fundamentals-link-method ccm` explicitly selects licensed `crsp.ccmxpf_lnkhist`, effective link dates, link types `LC`/`LU`, and primary flags `P`/`C`. It requires CCM access.
+
+Quarterly flows, TTM aggregation, earnings-release availability, and conservative lag fallback retain the existing calculations with either method. TTM history and daily forward fills cannot cross a linked-company segment. Securities without eligible links retain missing fundamentals. Standard FUNDQ can include later restatements; it is not an as-reported vintage database. A build with no linked financial rows or no retained fundamental factors fails instead of publishing a price-only model.
+
+Cash-flow year-to-date differences stay within the same GVKEY, fiscal year, and fiscal year-end month (`FYR`), following [WRDS's fiscal-series identification](https://wrds-www.wharton.upenn.edu/pages/wrds-research/macros/wrds-macro-quarterize/). Competing observations for the same company and period are quarantined rather than arbitrarily selected. A dated missing-value marker stops stale daily values at the earliest candidate availability; balances recover on the next usable report and TTM flows recover after four clean periods. All competing source rows are saved in `fundamental_link_audit/fundq_quality.*`. This conservative ambiguity policy supplements the original factor formulas.
+
+WRDS access must include CRSP CIZ stock data, Compustat quarterly fundamentals, and the tables required by the chosen linking method. Historical CUSIP matching uses the account's CRSP and Compustat security histories without querying CCM. Missing access or incompatible schemas fail explicitly. The pipeline never falls back to Massive, legacy CRSP, or Compustat prices.
+
+New defaults use `data/processed_crsp`, `data/cache_crsp`, and `data/live_crsp`. Data rows must carry `source=crsp_wrds`; old Massive and Compustat-price caches are rejected. The code migration does not relabel or rewrite existing data or historical reports.
+
+## Refresh Data and Rerun Regression
+
+When ready, activate the Python environment and configure WRDS authentication as below. Choose the full research window, ending on a session available in your CRSP subscription:
+
+```bash
+python scripts/run_clean_pipeline.py \
+  --start 2023-01-01 \
+  --end 2025-12-31 \
+  --out-dir data/processed_crsp \
+  --fundamentals-link-method historical_cusip \
+  --refresh \
+  --run-diagnostics
+```
+
+This command redownloads the requested history, renews query caches, reconstructs every factor and forward return, and reruns the existing daily ridge regressions. It preserves the default regularization, preprocessing, one-session horizon, and portfolio rules. Use the same model arguments as your previous run when comparing providers; `--ridge auto` remains an explicit option. `--no-cache` disables both cache reads and writes.
+
+Downloads, factor construction, regressions, and default diagnostics run in a temporary sibling directory. On success, a previous output directory is retained as `processed_crsp.backup-<timestamp>-<id>` and the complete new run is published. A failed run leaves the previous dataset intact. Saved weights and scores are regenerated by downstream jobs, not copied from the old run. Custom diagnostics paths inside `--out-dir` are staged too; a custom external diagnostics path is written separately.
+
+`pipeline_summary.json` records the requested window, observed first/last data dates, source policy, build time, regression settings, and coverage. Check the observed dates because CRSP publication can lag the requested end date. Then rerun the backtests below. The close-to-next-open configuration writes to `data/close_to_next_open_backtest_crsp`, and daily reports write to `reports/daily_crsp`; prior reports remain historical artifacts.
+
+`fundamental_link_audit/` contains local CSV and Parquet copies of accepted links, candidate matches, and the source histories supplied by the provider, plus `summary.json` and `coverage_by_date.csv`. Coverage reports linked security-days and market-cap-weighted coverage after the NASDAQ bottom-20% exclusion, with separate results for the final tradable set. Identifier-link coverage does not imply that a financial statement or factor value is available. `fundamental_factor_coverage.csv` records each accounting factor's finite coverage and filtering outcome; the pipeline summary records raw and kept fundamental-factor counts. These evidence files remain local licensed-data outputs and are copied with dynamic-model results.
+
+The checked-in daily backtest and live-report YAML configurations explicitly require `fundamentals_link_method: historical_cusip` in the saved model's provenance. To consume a CCM build, set that configuration value to `ccm`. Dynamic runs can enforce the same provenance with `--fundamentals-link-method historical_cusip`.
+
+Check the generated source, security alignment, and coverage before running downstream jobs:
+
+```bash
+python tools/validate_outputs.py data/processed_crsp
+python tools/audit_historical_links.py data/processed_crsp --write-json data/processed_crsp/fundamental_link_audit/validation.json
+```
+
+The validator's finite-coverage thresholds are configurable for research windows with sparse history.
 
 ## Paper Execution
 
@@ -377,14 +427,14 @@ Build the pipeline:
 python scripts/run_clean_pipeline.py \
   --start 2023-01-01 \
   --end 2026-01-01 \
-  --out-dir data/processed_wrds
+  --out-dir data/processed_crsp
 ```
 
 Run a factor backtest:
 
 ```bash
 python scripts/run_backtest.py \
-  --input-dir data/processed_wrds \
+  --input-dir data/processed_crsp \
   --method ewma \
   --lookback 120 \
   --quantile 0.10 \
@@ -400,7 +450,7 @@ python scripts/run_close_to_next_open_backtest.py \
 
 ## Main Outputs
 
-`nasdaq_membership.parquet` stores historical exchange intervals; `daily_bars.parquet` stores WRDS prices and capitalization. Both are required by downstream jobs. `tickers.csv` records stable IDs, broker symbols, and security termination metadata.
+`nasdaq_membership.parquet` stores historical exchange intervals; `daily_bars.parquet` stores WRDS prices and capitalization. Both are required by downstream jobs. `tickers.csv` records PERMNO IDs, broker symbols, and CRSP delisting metadata.
 
 ```text
 X.npy                         # T x N x K exposure tensor

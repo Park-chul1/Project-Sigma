@@ -82,10 +82,10 @@ class IBKRPaperBroker:
         self.ib.connect(config.IBKR_HOST, config.IBKR_PORT, clientId=config.IBKR_BROKER_CLIENT_ID, timeout=10)
 
     def _stock(self, ticker: str):
+        if "_" in ticker or ticker.isdecimal():
+            raise ValueError("Broker orders require a resolved trading symbol, not a CRSP PERMNO")
         from ib_insync import Stock
 
-        if "_" in ticker:
-            raise ValueError("Broker orders require a resolved trading symbol, not a Compustat security identifier")
         return Stock(ticker, "SMART", "USD")
 
     def _min_tick(self, contract) -> float:

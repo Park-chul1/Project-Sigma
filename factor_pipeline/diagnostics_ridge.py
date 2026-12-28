@@ -426,7 +426,7 @@ def run_estimation_diagnostics(
     valid_mask: np.ndarray,
     lambdas: list[float] | None = None,
     factor_names: list[str] | None = None,
-    output_dir: str | Path = "data/processed/diagnostics",
+    output_dir: str | Path = "data/processed_crsp/diagnostics",
     min_names: int = 30,
 ) -> dict[str, Any]:
     """

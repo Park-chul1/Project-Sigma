@@ -36,7 +36,7 @@ def test_no_lookahead_in_daily_history(tmp_path):
         "low": [9, 98],
         "close": [10, 99],
         "volume": [1000, 1000],
-        "source": "compustat_wrds",
+        "source": "crsp_wrds",
     })
     update_local_bar_cache(bars, path)
     hist = load_recent_history(["A"], 10, path, end_time=pd.Timestamp("2026-05-11"))
@@ -159,7 +159,7 @@ def test_live_rejects_non_wrds_and_intraday_providers():
     from live.data import make_provider
 
     for provider in ["massive", "ibkr_delayed", "yfinance"]:
-        with pytest.raises(ValueError, match="Compustat WRDS"):
+        with pytest.raises(ValueError, match="CRSP WRDS"):
             make_provider(cfg(DATA_PROVIDER=provider))
     with pytest.raises(ValueError, match="daily bars only"):
         cfg(BAR_INTERVAL="15m").validate()
@@ -169,31 +169,35 @@ def test_live_cache_rejects_unprovenanced_prices(tmp_path):
     from live.data import CachedOnlyProvider
 
     path = tmp_path / "bars.parquet"
-    pd.DataFrame({"date": [pd.Timestamp("2026-05-12")], "ticker": ["000001_01"], "close": [10]}).to_parquet(path)
-    with pytest.raises(ValueError, match="exclusively from Compustat/WRDS"):
-        CachedOnlyProvider(cfg(CACHE_PATH=path)).fetch_latest_daily_bars(["000001_01"], "2026-05-12")
+    pd.DataFrame({"date": [pd.Timestamp("2026-05-12")], "ticker": ["10001"], "close": [10]}).to_parquet(path)
+    with pytest.raises(ValueError, match="exclusively from CRSP/WRDS"):
+        CachedOnlyProvider(cfg(CACHE_PATH=path)).fetch_latest_daily_bars(["10001"], "2026-05-12")
 
 
-def test_live_universe_historical_members_and_bottom_market_cap(tmp_path):
+@pytest.mark.parametrize("numeric_parquet_ids", [False, True])
+def test_live_universe_historical_members_and_bottom_market_cap(tmp_path, numeric_parquet_ids):
     from live.data import load_universe
 
-    names = [f"{i:06d}_01" for i in range(1, 7)]
+    names = [str(10000 + i) for i in range(1, 7)]
     membership = pd.DataFrame({
         "ticker": names,
         "from_date": pd.to_datetime(["2020-01-01"] * 5 + ["2026-05-13"]),
         "thru_date": pd.to_datetime([None] * 6),
-        "source": "compustat_wrds",
+        "source": "crsp_wrds",
     })
     bars = pd.DataFrame({
         "ticker": names * 2,
         "date": pd.to_datetime(["2026-05-12"] * 6 + ["2026-05-13"] * 6),
         "market_cap": [1, 2, 3, 4, 5, 1000, 999, 5, 4, 3, 2, 1],
         "volume": [999999, 10, 1, 1, 1, 1] * 2,
-        "source": "compustat_wrds",
+        "source": "crsp_wrds",
     })
+    if numeric_parquet_ids:
+        membership["ticker"] = membership["ticker"].astype(int)
+        bars["ticker"] = bars["ticker"].astype(int)
     membership.to_parquet(tmp_path / "members.parquet")
     bars.to_parquet(tmp_path / "bars.parquet")
-    pd.DataFrame({"ticker": names, "delisted_utc": pd.NaT, "source": "compustat_wrds"}).to_csv(tmp_path / "tickers.csv", index=False)
+    pd.DataFrame({"ticker": names, "delisted_utc": pd.NaT, "source": "crsp_wrds"}).to_csv(tmp_path / "tickers.csv", index=False)
     config = cfg(MEMBERSHIP_PATH=tmp_path / "members.parquet", UNIVERSE_BARS_PATH=tmp_path / "bars.parquet", UNIVERSE_PATH=tmp_path / "tickers.csv")
     assert load_universe(config, "2026-05-12") == names[1:5][::-1]
     metadata = pd.read_csv(tmp_path / "tickers.csv")
@@ -214,21 +218,21 @@ def test_broker_symbol_mapping_rejects_ambiguous_symbols(tmp_path):
     from live.data import load_broker_symbol_map
 
     path = tmp_path / "tickers.csv"
-    pd.DataFrame({"ticker": ["000001_01", "000002_01"], "symbol": ["ABC", "ABC"], "source": "compustat_wrds"}).to_csv(path, index=False)
+    pd.DataFrame({"ticker": ["10001", "10002"], "symbol": ["ABC", "ABC"], "source": "crsp_wrds"}).to_csv(path, index=False)
     with pytest.raises(ValueError, match="ambiguous"):
-        load_broker_symbol_map(path, ["000001_01", "000002_01"])
-    assert load_broker_symbol_map(path, ["000001_01"]).to_dict() == {"000001_01": "ABC"}
+        load_broker_symbol_map(path, ["10001", "10002"])
+    assert load_broker_symbol_map(path, ["10001"]).to_dict() == {"10001": "ABC"}
 
 
 def test_paper_order_inputs_use_raw_prices_and_resolved_symbols(tmp_path):
     from live.paper_order_submitter import _report_execution_inputs
 
     pd.DataFrame({
-        "ticker": ["000001_01"], "symbol": ["ABC"], "source": ["compustat_wrds"],
+        "ticker": ["10001"], "symbol": ["ABC"], "source": ["crsp_wrds"],
         "signal_price": [5.0], "raw_signal_price": [100.0],
     }).to_csv(tmp_path / "alpha_rankings.csv", index=False)
-    symbols, prices = _report_execution_inputs(tmp_path, ["000001_01"])
-    assert symbols.to_dict() == {"000001_01": "ABC"}
+    symbols, prices = _report_execution_inputs(tmp_path, ["10001"])
+    assert symbols.to_dict() == {"10001": "ABC"}
     assert prices.to_dict() == {"ABC": 100.0}
 
 
@@ -236,7 +240,7 @@ def test_paper_order_inputs_reject_legacy_symbol_only_reports(tmp_path):
     from live.paper_order_submitter import _report_execution_inputs
 
     pd.DataFrame({"ticker": ["ABC"], "signal_price": [100.0]}).to_csv(tmp_path / "alpha_rankings.csv", index=False)
-    with pytest.raises(ValueError, match="exclusively from Compustat/WRDS"):
+    with pytest.raises(ValueError, match="exclusively from CRSP/WRDS"):
         _report_execution_inputs(tmp_path, ["ABC"])
 
 
@@ -244,12 +248,12 @@ def test_after_close_forces_cap_exit_even_with_zero_turnover_and_keeps_raw_price
     import live.daily_jobs as jobs
     from backtests.close_to_next_open_daily import DailyBacktestConfig
 
-    names = [f"{i:06d}_01" for i in range(1, 6)]
+    names = [str(10000 + i) for i in range(1, 6)]
     dates = pd.bdate_range("2026-05-11", periods=3)
     pd.DataFrame({"date": dates}).to_csv(tmp_path / "dates.csv", index=False)
-    pd.DataFrame({"ticker": names, "symbol": ["A", "B", "C", "D", "E"], "delisted_utc": pd.NaT, "source": "compustat_wrds"}).to_csv(tmp_path / "tickers.csv", index=False)
+    pd.DataFrame({"ticker": names, "symbol": ["A", "B", "C", "D", "E"], "delisted_utc": pd.NaT, "source": "crsp_wrds"}).to_csv(tmp_path / "tickers.csv", index=False)
     pd.DataFrame({"factor": ["f1"]}).to_csv(tmp_path / "factor_names.csv", index=False)
-    pd.DataFrame({"ticker": names, "from_date": dates[0], "thru_date": pd.NaT, "source": "compustat_wrds"}).to_parquet(tmp_path / "nasdaq_membership.parquet")
+    pd.DataFrame({"ticker": names, "from_date": dates[0], "thru_date": pd.NaT, "source": "crsp_wrds"}).to_parquet(tmp_path / "nasdaq_membership.parquet")
     exposures = np.tile(np.array([-3., -2., -1., 1., 3.])[None, :, None], (3, 1, 1))
     np.save(tmp_path / "X.npy", exposures)
     np.save(tmp_path / "factor_returns.npy", np.ones((3, 1)) * .02)
@@ -260,7 +264,7 @@ def test_after_close_forces_cap_exit_even_with_zero_turnover_and_keeps_raw_price
             rows.append({
                 "ticker": name, "date": date, "close": 10., "raw_close": 100.,
                 "volume": 10000., "market_cap": .1 if t == 2 and i == 4 else float(i + 1),
-                "source": "compustat_wrds",
+                "source": "crsp_wrds",
             })
     pd.DataFrame(rows).to_parquet(tmp_path / "daily_bars.parquet")
     config = DailyBacktestConfig(
@@ -290,8 +294,8 @@ def test_share_sizing_uses_unadjusted_close_only():
 def test_zero_target_report_can_liquidate_excluded_holding(tmp_path, monkeypatch):
     import live.paper_order_submitter as submitter
 
-    pd.DataFrame({"ticker": ["000001_01"], "target_weight": [0.], "source": ["compustat_wrds"]}).to_csv(tmp_path / "target_positions.csv", index=False)
-    pd.DataFrame({"ticker": ["000001_01"], "symbol": ["ABC"], "raw_signal_price": [100.], "source": ["compustat_wrds"]}).to_csv(tmp_path / "alpha_rankings.csv", index=False)
+    pd.DataFrame({"ticker": ["10001"], "target_weight": [0.], "source": ["crsp_wrds"]}).to_csv(tmp_path / "target_positions.csv", index=False)
+    pd.DataFrame({"ticker": ["10001"], "symbol": ["ABC"], "raw_signal_price": [100.], "source": ["crsp_wrds"]}).to_csv(tmp_path / "alpha_rankings.csv", index=False)
 
     class Broker:
         def __init__(self, config):
@@ -313,6 +317,32 @@ def test_zero_target_report_can_liquidate_excluded_holding(tmp_path, monkeypatch
 def test_invalid_target_report_cannot_be_interpreted_as_liquidation(tmp_path):
     from live.paper_order_submitter import load_target_weights
 
-    pd.DataFrame({"ticker": ["000001_01"], "target_weight": [np.nan], "source": ["compustat_wrds"]}).to_csv(tmp_path / "target_positions.csv", index=False)
+    pd.DataFrame({"ticker": ["10001"], "target_weight": [np.nan], "source": ["crsp_wrds"]}).to_csv(tmp_path / "target_positions.csv", index=False)
     with pytest.raises(ValueError, match="finite weights"):
         load_target_weights(tmp_path)
+
+
+@pytest.mark.parametrize("identifier", ["10001", "001234_01"])
+def test_broker_rejects_unresolved_security_ids_before_contract_creation(identifier):
+    from live.broker import IBKRPaperBroker
+
+    broker = object.__new__(IBKRPaperBroker)
+    with pytest.raises(ValueError, match="resolved trading symbol"):
+        broker._stock(identifier)
+
+
+def test_next_open_rejects_pre_crsp_report_before_mutating_execution(tmp_path, monkeypatch):
+    import json
+    import live.daily_jobs as jobs
+    from backtests.close_to_next_open_daily import DailyBacktestConfig
+
+    report = tmp_path / "2026-05-12"
+    report.mkdir()
+    pd.DataFrame({"ticker": ["10001"]}).to_csv(report / "orders.csv", index=False)
+    (report / "pipeline_metadata.json").write_text(json.dumps({"data_source": "compustat_wrds"}))
+    execution = report / "execution_quality.csv"
+    execution.write_text("ticker,date\n10001,2026-05-12\n")
+    monkeypatch.setattr(jobs, "load_daily_job_config", lambda _: DailyBacktestConfig(reports_dir=tmp_path))
+    with pytest.raises(ValueError, match="CRSP/WRDS"):
+        jobs.run_next_open_execution_job("2026-05-13")
+    assert execution.read_text() == "ticker,date\n10001,2026-05-12\n"

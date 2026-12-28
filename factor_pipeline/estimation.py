@@ -67,7 +67,8 @@ def _solve_ridge_normal(A: np.ndarray, y: np.ndarray, ridge: float) -> np.ndarra
     return np.linalg.lstsq(A, y, rcond=None)[0]
 
 
-def _select_ridge_gcv(A: np.ndarray, y: np.ndarray, ridge_grid: np.ndarray) -> float:
+def _select_ridge_gcv(A: np.ndarray, y: np.ndarray, ridge_grid: np.ndarray,
+                      intercept_df: int = 0) -> float:
     """Pick lambda by generalized cross-validation for one cross-section."""
     ridge_grid = np.asarray(ridge_grid, dtype=float)
     ridge_grid = ridge_grid[np.isfinite(ridge_grid) & (ridge_grid >= 0)]
@@ -87,10 +88,15 @@ def _select_ridge_gcv(A: np.ndarray, y: np.ndarray, ridge_grid: np.ndarray) -> f
     best_lambda = float(ridge_grid[0])
 
     for lam in ridge_grid:
-        beta = vt.T @ (s_uty / (s2 + lam))
+        denom_s = s2 + lam
+        # At lambda zero use the same numerical-rank convention as a
+        # pseudoinverse, including centered constant/duplicate columns.
+        tolerance = max(A.shape) * np.finfo(float).eps * (singular_values.max() if singular_values.size else 0.)
+        usable = denom_s > 0 if lam > 0 else singular_values > tolerance
+        beta = vt.T @ np.divide(s_uty, denom_s, out=np.zeros_like(s_uty), where=usable)
         resid = y - A @ beta
         rss = float(resid @ resid)
-        df = float(np.sum(s2 / (s2 + lam)))
+        df = intercept_df + float(np.sum(np.divide(s2, denom_s, out=np.zeros_like(s2), where=usable)))
         denom = max(A.shape[0] - df, 1e-12)
         score = (rss / A.shape[0]) / ((denom / A.shape[0]) ** 2)
         if not np.isfinite(score):
@@ -121,12 +127,18 @@ def _estimate_one_date(
         mask &= mask_t
     n_obs = int(mask.sum())
 
+    # Impute neutral exposures first, then center on the exact fitted rows.
+    # Target availability and fitting masks can make this subset differ from
+    # the cross-section used to standardize X. Centering y alone is not an
+    # unpenalized-intercept regression in that case.
+    A = np.where(np.isfinite(Xt[mask]), Xt[mask], 0.0)
+    y = rt[mask]
+    if n_obs:
+        A = A - A.mean(axis=0)
+        y = y - y.mean()
+
     ridge_t = (
-        _select_ridge_gcv(
-            np.where(np.isfinite(Xt[mask]), Xt[mask], 0.0),
-            rt[mask] - np.nanmean(rt[mask]),
-            grid,
-        )
+        _select_ridge_gcv(A, y, grid, intercept_df=1)
         if ridge_selection == "gcv" and n_obs > 0
         else fixed_ridge
     )
@@ -137,12 +149,6 @@ def _estimate_one_date(
         required = max(min_names, K + 2) if require_full_rank_without_ridge else min_names
     if n_obs < required:
         return t, out, ridge_t, n_obs
-
-    A = np.where(np.isfinite(Xt[mask]), Xt[mask], 0.0)
-    y = rt[mask]
-    # Center y cross-sectionally so intercept-like market return does not
-    # get forced into style factors. A true intercept can be added later.
-    y = y - np.nanmean(y)
 
     try:
         if solver == "qr":
@@ -167,7 +173,11 @@ def estimate_factor_returns(
     n_jobs: int = 1,
     return_diagnostics: bool = False,
 ) -> np.ndarray | tuple[np.ndarray, pd.DataFrame]:
-    """Estimate daily cross-sectional factor returns.
+    """Estimate daily style slopes with an unpenalized fitted intercept.
+
+    Both the neutral-imputed design and target are centered on the same valid
+    fitting rows. The returned array contains slopes only. The contemporaneous
+    fitted market intercept is deliberately not forecast as stock-level alpha.
 
     With ridge > 0, the system is allowed to be underdetermined (N < K) because
     the ridge penalty makes the normal equations numerically solvable. With

@@ -1,7 +1,8 @@
 import numpy as np
 import pandas as pd
+import pytest
 
-from factor_pipeline.preprocess import build_exposure_tensor
+from factor_pipeline.preprocess import apply_universe_mask, build_exposure_tensor, preprocess_factor_dict
 from factor_pipeline.estimation import estimate_factor_returns
 
 
@@ -78,6 +79,54 @@ def test_build_exposure_tensor_drops_nearly_duplicate_factors():
     assert row["drop_reason"] == "high_corr"
     assert row["corr_with"] == "mom_1"
     assert abs(row["corr_value"] + 1.0) < 1e-12
+
+
+@pytest.mark.parametrize("fill_missing", [False, True])
+@pytest.mark.parametrize("masked", [False, True])
+def test_consuming_tensor_build_matches_legacy_stack_and_preserves_default_inputs(fill_missing, masked):
+    rng = np.random.default_rng(61)
+    dates = pd.bdate_range("2024-01-01", periods=7)
+    names = list("ABCDEFGH")
+    raw = pd.DataFrame(rng.normal(size=(7, 8)), index=dates, columns=names)
+    raw.iloc[0, 0] = np.nan
+    raw.iloc[2, 4] = np.inf
+    raw.iloc[-1] = np.nan
+    factors = {"value": raw, "inverse_duplicate": -raw, "other": raw**2, "sparse": raw * np.nan}
+    originals = {name: frame.copy() for name, frame in factors.items()}
+    universe = pd.DataFrame(True, index=dates, columns=names) if masked else None
+    if universe is not None:
+        universe.iloc[1:3, 2:4] = False
+    params = dict(min_names=3, min_factor_coverage=.1, corr_min_overlap=3)
+    processed, expected_diag = preprocess_factor_dict(apply_universe_mask(factors, universe), **params)
+    expected_names = list(processed)
+    expected = np.stack([
+        np.where(np.isfinite(frame), frame, 0.) if fill_missing else frame.to_numpy(dtype=float)
+        for frame in processed.values()
+    ], axis=2)
+    default, default_names, default_diag = build_exposure_tensor(
+        factors, universe_mask=universe, fill_missing=fill_missing, **params,
+    )
+    for name in originals:
+        pd.testing.assert_frame_equal(factors[name], originals[name])
+    consumed, consumed_names, consumed_diag = build_exposure_tensor(
+        factors, universe_mask=universe, fill_missing=fill_missing, consume_input=True, **params,
+    )
+    assert factors == {}
+    assert default_names == consumed_names == expected_names
+    np.testing.assert_array_equal(default, expected)
+    np.testing.assert_array_equal(consumed, expected)
+    assert default.flags.c_contiguous and consumed.flags.c_contiguous
+    pd.testing.assert_frame_equal(default_diag, expected_diag)
+    pd.testing.assert_frame_equal(consumed_diag, expected_diag)
+
+
+def test_consuming_all_dropped_factors_retains_date_and_security_dimensions():
+    factors = {"missing": pd.DataFrame(np.nan, index=range(3), columns=list("ABCD"))}
+    X, names, diagnostics = build_exposure_tensor(factors, min_names=2, consume_input=True)
+    assert factors == {}
+    assert X.shape == (3, 4, 0)
+    assert names == []
+    assert diagnostics["drop_reason"].tolist() == ["low_coverage"]
 
 
 def test_ridge_estimation_works_when_factor_count_exceeds_names():

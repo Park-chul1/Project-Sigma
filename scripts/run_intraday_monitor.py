@@ -11,7 +11,7 @@ if str(ROOT) not in sys.path:
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Intraday monitor: order/risk/connectivity checks only, no signal recomputation")
-    p.add_argument("--report-dir", default="reports/daily")
+    p.add_argument("--report-dir", default="reports/daily_crsp")
     args = p.parse_args()
     print("intraday monitor policy: no alpha recomputation and no delayed-data rebalancing")
     print(f"watching reports under: {args.report_dir}")

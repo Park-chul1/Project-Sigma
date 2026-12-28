@@ -15,11 +15,13 @@ from backtests.close_to_next_open_daily import (
     write_residual_heatmap,
     _rank_weights_one_day,
     _safe_git_hash,
+    validate_model_target_availability,
 )
 from factor_pipeline.simple_config import load_config_dict
 from factor_pipeline.signals import predict_factor_returns
+from factor_pipeline.target_availability import require_legacy_close_target
 from factor_pipeline.panel import delisting_dates
-from factor_pipeline.universe import load_wrds_universe_mask, validate_wrds_source
+from factor_pipeline.universe import WRDS_SOURCE, load_wrds_universe_mask, validate_wrds_source, validate_fundamentals_link_method
 
 
 def load_daily_job_config(path: str | Path | None) -> DailyBacktestConfig:
@@ -71,6 +73,9 @@ def _assert_signal_date_available(cfg: DailyBacktestConfig, signal_date: pd.Time
 
 def _load_static_inputs(cfg: DailyBacktestConfig) -> dict:
     input_dir = Path(cfg.input_dir)
+    validate_model_target_availability(input_dir, cfg)
+    require_legacy_close_target(input_dir, 'Live daily jobs')
+    fundamentals_link_method = validate_fundamentals_link_method(input_dir, cfg.fundamentals_link_method)
     dates = pd.DatetimeIndex(pd.to_datetime(pd.read_csv(input_dir / "dates.csv")["date"]).dt.normalize())
     tickers_df = pd.read_csv(input_dir / "tickers.csv", dtype={"ticker": str, "symbol": str})
     validate_wrds_source(tickers_df, "daily report security metadata")
@@ -94,6 +99,7 @@ def _load_static_inputs(cfg: DailyBacktestConfig) -> dict:
         "company_names": company_names,
         "symbols": tickers_df.set_index(ticker_col)["symbol"].to_dict(),
         "delisting_dates": delisting_dates(tickers_df, tickers),
+        "fundamentals_link_method": fundamentals_link_method,
     }
 
 
@@ -465,7 +471,7 @@ def run_after_close_signal_once(date: str | pd.Timestamp, cfg: DailyBacktestConf
     alpha_rankings["signal_price"] = close
     alpha_rankings["raw_signal_price"] = close
     alpha_rankings["symbol"] = alpha_rankings["ticker"].map(static["symbols"])
-    alpha_rankings["source"] = "compustat_wrds"
+    alpha_rankings["source"] = WRDS_SOURCE
     alpha_rankings["execution_date"] = execution_date
     alpha_rankings["execution_price"] = np.nan
     alpha_rankings["exit_date"] = pd.NaT
@@ -582,8 +588,9 @@ def run_after_close_signal_once(date: str | pd.Timestamp, cfg: DailyBacktestConf
             "execution_bars_path": str(market_bars_path),
             "reports_dir": str(cfg.reports_dir),
         },
-        "data_source": "compustat_wrds",
-        "universe": "historical_nasdaq_exchg_14",
+        "data_source": WRDS_SOURCE,
+        "fundamentals_link_method": static["fundamentals_link_method"],
+        "universe": "historical_nasdaq_primaryexch_q",
         "exclude_bottom_market_cap_fraction": 0.20,
         "input_files": {
             "input_dir": str(cfg.input_dir),
@@ -650,18 +657,22 @@ def run_next_open_execution_job(date: str | pd.Timestamp, config_path: str | Pat
         raise FileNotFoundError(f"No after-close order plans found under {cfg.reports_dir}")
     order_path = candidates[-1]
     report_dir = order_path.parent
-    orders = pd.read_csv(order_path)
+    metadata_path = report_dir / "pipeline_metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.exists() else {}
+    if metadata.get("data_source") != WRDS_SOURCE:
+        raise ValueError("Next-open execution requires a CRSP/WRDS signal report; regenerate the report")
+    if cfg.fundamentals_link_method is not None and metadata.get("fundamentals_link_method") != cfg.fundamentals_link_method:
+        raise ValueError("Next-open signal report does not use the configured fundamentals linking method")
+    orders = pd.read_csv(order_path, dtype={"ticker": str, "symbol": str})
     eq_path = report_dir / "execution_quality.csv"
     if eq_path.exists():
-        execution = pd.read_csv(eq_path)
+        execution = pd.read_csv(eq_path, dtype={"ticker": str, "symbol": str})
     else:
         execution = pd.DataFrame()
     if not execution.empty:
         execution["date"] = execution_date.date().isoformat()
         execution["order_status"] = execution.get("order_status", "filled")
         execution.to_csv(eq_path, index=False)
-    metadata_path = report_dir / "pipeline_metadata.json"
-    metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.exists() else {}
     metadata["next_open_execution_job"] = {
         "execution_date": execution_date.date().isoformat(),
         "loaded_order_plan": str(order_path),

@@ -2,6 +2,10 @@
 import socket
 import sys
 
+# Manual network diagnostic, invoked with host/port from the command line.
+# Keep the offline test suite from collecting it as a fixture-based test.
+__test__ = False
+
 def test_ibkr_connection(host, port):
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

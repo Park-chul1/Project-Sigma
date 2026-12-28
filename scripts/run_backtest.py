@@ -13,12 +13,13 @@ if str(ROOT) not in sys.path:
 
 from factor_pipeline.backtest import run_factor_backtest
 from factor_pipeline.diagnostics import save_json, array_summary
-from factor_pipeline.universe import load_wrds_universe_mask
+from factor_pipeline.universe import WRDS_SOURCE, load_wrds_universe_mask, validate_wrds_source
+from factor_pipeline.target_availability import require_legacy_close_target
 
 
 def parse_args():
     p = argparse.ArgumentParser(description="Run long-short backtest from saved factor pipeline outputs")
-    p.add_argument("--input-dir", default="data/processed_wrds")
+    p.add_argument("--input-dir", default="data/processed_crsp")
     p.add_argument("--out-dir", default=None)
     p.add_argument("--method", default="latest", choices=["latest", "rolling", "ewma", "zero", "oracle"])
     p.add_argument("--lookback", type=int, default=20)
@@ -41,6 +42,7 @@ def parse_args():
 def main():
     args = parse_args()
     input_dir = Path(args.input_dir)
+    require_legacy_close_target(input_dir, 'Legacy factor backtest')
     out_dir = Path(args.out_dir) if args.out_dir else input_dir / f"backtest_{args.method}_q{args.quantile:g}_lb{args.lookback}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -51,7 +53,9 @@ def main():
 
     dates_path = input_dir / "dates.csv"
     dates = pd.read_csv(dates_path)["date"]
-    tickers = pd.read_csv(input_dir / "tickers.csv", dtype={"ticker": str})["ticker"].tolist()
+    metadata = pd.read_csv(input_dir / "tickers.csv", dtype={"ticker": str})
+    validate_wrds_source(metadata, "backtest security metadata")
+    tickers = metadata["ticker"].tolist()
     policy_mask = load_wrds_universe_mask(input_dir, pd.DatetimeIndex(pd.to_datetime(dates)), tickers)
     tradable_mask &= policy_mask.to_numpy(dtype=bool)
 
@@ -82,6 +86,7 @@ def main():
         np.save(out_dir / "f_pred.npy", result["f_pred"])
 
     summary = {
+        "data_source": WRDS_SOURCE,
         "warning": "method=oracle intentionally uses same-date realized factor returns and is look-ahead only. Do not treat oracle as tradable.",
         "input_dir": str(input_dir),
         "params": vars(args),

@@ -2,27 +2,42 @@
 from __future__ import annotations
 
 import math
+import json
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 
-WRDS_SOURCE = "compustat_wrds"
+WRDS_SOURCE = "crsp_wrds"
 BOTTOM_MARKET_CAP_FRACTION = 0.20
 
 
 def validate_wrds_source(frame: pd.DataFrame, label: str = "data") -> None:
     if frame.empty:
-        raise ValueError(f"{label} is empty; rebuild from Compustat/WRDS")
+        raise ValueError(f"{label} is empty; rebuild from CRSP/WRDS")
     if "source" not in frame or not frame["source"].eq(WRDS_SOURCE).all():
-        raise ValueError(f"{label} must come exclusively from Compustat/WRDS; rebuild the dataset")
+        raise ValueError(f"{label} must come exclusively from CRSP/WRDS; rebuild the dataset")
+
+
+def validate_fundamentals_link_method(input_dir: str | Path, expected: str | None) -> str | None:
+    """Check the selected model's linking provenance without rebuilding factors."""
+    path = Path(input_dir) / "pipeline_summary.json"
+    if not path.exists():
+        if expected is not None:
+            raise ValueError("Missing pipeline_summary.json for the required fundamentals linking method")
+        return None
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    actual = summary.get("data_policy", {}).get("fundamentals_link_method")
+    if expected is not None and actual != expected:
+        raise ValueError(f"Saved fundamentals linking method is {actual!r}; configuration requires {expected!r}")
+    return actual
 
 
 def build_nasdaq_membership_mask(
     membership: pd.DataFrame, dates: pd.DatetimeIndex, tickers: list[str],
 ) -> pd.DataFrame:
-    """Union of Compustat historical EXCHG=14 intervals (inclusive bounds).
+    """Union of CRSP historical NASDAQ intervals (inclusive bounds).
 
     Re-entry is supported; current exchange/status is never backfilled into
     earlier dates. A missing through date represents a still-open interval.
@@ -81,6 +96,7 @@ def load_wrds_universe_mask(input_dir: str | Path, dates: pd.DatetimeIndex, tick
     validate_wrds_source(bars, "Daily bars")
     if "market_cap" not in bars:
         raise ValueError("Daily WRDS bars must include point-in-time market_cap")
+    bars["ticker"] = bars["ticker"].astype(str)
     bars["date"] = pd.to_datetime(bars["date"]).dt.normalize()
     caps = bars.pivot(index="date", columns="ticker", values="market_cap")
     members = build_nasdaq_membership_mask(membership, dates, tickers)

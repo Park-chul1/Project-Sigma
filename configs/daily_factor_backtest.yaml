@@ -1,7 +1,8 @@
-input_dir: data/processed_wrds
-out_dir: data/close_to_next_open_backtest
-daily_bars_path: data/processed_wrds/daily_bars.parquet
-reports_dir: reports/daily
+input_dir: data/processed_crsp
+fundamentals_link_method: historical_cusip
+out_dir: data/close_to_next_open_backtest_crsp
+daily_bars_path: data/processed_crsp/daily_bars.parquet
+reports_dir: reports/daily_crsp
 rebalance_frequency: daily
 holding_period_days: 1
 long_quantile: 0.9

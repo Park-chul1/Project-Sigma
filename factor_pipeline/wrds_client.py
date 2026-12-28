@@ -22,7 +22,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any
+from typing import Any, Callable, Iterable, Iterator
 
 import numpy as np
 import pandas as pd
@@ -291,20 +291,55 @@ def download_security_metadata(client: WRDSClient, membership: pd.DataFrame) -> 
     return out.sort_values("ticker").reset_index(drop=True)
 
 
+def merge_price_processing(audits: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Combine per-batch row counts without changing the source policies."""
+    combined: dict[str, Any] = {}
+    for audit in audits:
+        if not combined:
+            combined = dict(audit)
+            continue
+        if combined.keys() != audit.keys():
+            raise ValueError("Daily source batches have inconsistent price-processing audits")
+        for name, value in audit.items():
+            if name.endswith("_rows"):
+                combined[name] += value
+            elif combined[name] != value:
+                raise ValueError("Daily source batches have inconsistent price-processing policies")
+    return combined
+
+
 def download_daily_bars(client: WRDSClient, membership: pd.DataFrame, start: Any, end: Any) -> pd.DataFrame:
-    """Fetch all bars for the historical issues, also outside NASDAQ intervals.
+    """Collect historical bars into one date/security-sorted dataframe.
+
+    Use ``iter_daily_bars`` when writing source artifacts so normalized history
+    need not be held in RAM. This wrapper preserves the original dataframe API.
+    """
+    frames = list(iter_daily_bars(client, membership, start, end))
+    if not frames:
+        return pd.DataFrame()
+    processing = merge_price_processing(frame.attrs["price_processing"] for frame in frames)
+    result = pd.concat(frames, ignore_index=True).sort_values(["date", "ticker"]).reset_index(drop=True)
+    result.attrs["price_processing"] = processing
+    return result
+
+
+def iter_daily_bars(client: WRDSClient, membership: pd.DataFrame, start: Any, end: Any) -> Iterator[pd.DataFrame]:
+    """Yield normalized daily bars for at most 250 company keys at a time.
 
     Retaining post-exit prices supports valuation of existing holdings. Membership
     masks must be applied by callers when constructing the investable universe.
+    Batches are company-disjoint and each is sorted by date/security, but their
+    concatenation is not globally sorted. Each batch carries price_processing
+    attrs; add its *_rows counts to obtain the full-source audit.
     """
     first, last = _dates(start, end)
     members = _members(membership)
     if members.empty:
-        return pd.DataFrame()
+        return
     client.require_columns("comp.sec_dprc", {"gvkey", "iid", "datadate", "prcod", "prchd", "prcld", "prccd", "ajexdi", "cshtrd", "cshoc", "curcdd", "qunit", "adrrc"})
     client.require_columns("comp.sec_dtrt", {"gvkey", "iid", "datadate", "trfd"})
     client.require_columns("comp.security", {"gvkey", "iid", "tpci"})
-    frames = []
+    saw_source_rows = False
     # Bound each request so a full NASDAQ history does not require one enormous
     # SQL IN tuple or an unbounded WRDS cursor.
     keys = sorted(members["gvkey"].unique())
@@ -319,19 +354,44 @@ def download_daily_bars(client: WRDSClient, membership: pd.DataFrame, start: Any
               AND p.curcdd = 'USD'
             ORDER BY p.gvkey, p.iid, p.datadate""",
             {"gvkeys": tuple(keys[offset:offset + 250]), "start": first.date().isoformat(), "end": last.date().isoformat()})
-        if not raw.empty:
-            frames.append(raw)
-    if not frames:
+        if raw.empty:
+            del raw
+            continue
+        saw_source_rows = True
+        batch = _normalize_daily_bars(raw, members)
+        del raw
+        # Every company belongs to exactly one request. Checking that invariant
+        # makes per-batch issue/date duplicate checks sufficient for the stream.
+        if not batch["gvkey"].isin(keys[offset:offset + 250]).all():
+            raise RuntimeError("Compustat daily query returned a company outside its requested batch.")
+        yield batch
+        del batch
+    if not saw_source_rows:
         raise RuntimeError("No USD daily bars returned by Compustat WRDS.")
-    out = _identifiers(pd.concat(frames, ignore_index=True))
+
+
+def _normalize_daily_bars(raw: pd.DataFrame, members: pd.DataFrame) -> pd.DataFrame:
+    """Apply the source normalization and audits independently within a batch."""
+    out = _identifiers(raw)
     out = out.loc[out["ticker"].isin(members["ticker"])].copy()
     out["date"] = pd.to_datetime(out["date"], errors="coerce").dt.normalize()
     if out["date"].isna().any() or out.duplicated(["ticker", "date"]).any():
         raise RuntimeError("Compustat prices have invalid dates or duplicate issue/date rows.")
+    source_quotation_missing = out["qunit"].isna()
     numeric = ["prcod", "prchd", "prcld", "prccd", "ajexdi", "cshtrd", "cshoc", "qunit", "trfd", "adrrc"]
     out[numeric] = out[numeric].apply(pd.to_numeric, errors="coerce")
     adjustment = out["ajexdi"].where(out["ajexdi"].gt(0))
-    quotation = out["qunit"].where(out["qunit"].gt(0))
+    quotation_valid = (np.isfinite(out["qunit"]) & out["qunit"].gt(0)).fillna(False)
+    quotation = out["qunit"].where(quotation_valid)
+    # This reader targets Compustat North America sec_dprc and requests USD
+    # prices. Its USD PRC* fields are native dollar prices even when the optional
+    # QUNIT column is unpopulated. This is an explicit source-specific convention,
+    # not a general interpretation of null QUNIT in Compustat Global. Preserve
+    # observed units and reject explicit zero/negative/infinite/malformed units.
+    native_usd_fallback = source_quotation_missing & out["curcdd"].eq("USD").fillna(False)
+    quotation = quotation.mask(native_usd_fallback, 1.0)
+    out["quotation_unit_used"] = quotation
+    out["quotation_unit_native_usd_fallback"] = native_usd_fallback
     for name, source in [("open", "prcod"), ("high", "prchd"), ("low", "prcld"), ("close", "prccd")]:
         out[f"raw_{name}"] = out[source].where(out[source].gt(0)) / quotation
         out[name] = out[f"raw_{name}"] / adjustment
@@ -350,21 +410,41 @@ def download_daily_bars(client: WRDSClient, membership: pd.DataFrame, start: Any
     out["dollar_volume"] = out["raw_close"] * out["raw_volume"]
     out["source"] = SOURCE
     keep = ["date", "ticker", "gvkey", "iid", "open", "high", "low", "close", "adj_close", "total_return_close",
-            "volume", "raw_open", "raw_high", "raw_low", "raw_close", "raw_volume", "shares_outstanding", "market_cap", "dollar_volume", "ajexdi", "adrrc", "source"]
-    return out[keep].sort_values(["date", "ticker"]).reset_index(drop=True)
+            "volume", "raw_open", "raw_high", "raw_low", "raw_close", "raw_volume", "shares_outstanding", "market_cap", "dollar_volume", "ajexdi", "adrrc",
+            "qunit", "quotation_unit_used", "quotation_unit_native_usd_fallback", "source"]
+    result = out[keep].sort_values(["date", "ticker"]).reset_index(drop=True)
+    result.attrs["price_processing"] = {
+        "source_table": "comp.sec_dprc (Compustat North America)",
+        "quotation_unit_policy": "Use observed finite positive QUNIT; for missing QUNIT on this North America USD source only, use native-dollar unit 1. Explicit invalid units remain missing.",
+        "source_rows": len(out),
+        "source_quotation_unit_missing_rows": int(source_quotation_missing.sum()),
+        "native_usd_unit_fallback_rows": int(native_usd_fallback.sum()),
+        "observed_valid_quotation_unit_rows": int(quotation_valid.sum()),
+        "explicit_invalid_quotation_unit_rows": int((~source_quotation_missing & ~quotation_valid).sum()),
+        "unresolved_quotation_unit_rows": int(quotation.isna().sum()),
+        "price_missing_policy": "Missing or nonpositive source PRC* prices remain missing; no price forward-fill or synthetic prices.",
+    }
+    return result
 
 
 def download_fundamentals(client: WRDSClient, membership: pd.DataFrame, start: Any, end: Any,
-                          lag_days: int = 60) -> pd.DataFrame:
+                          lag_days: int = 60, *, duplicate_policy: str = "error",
+                          ambiguity_audit: Callable[[pd.DataFrame], None] | None = None) -> pd.DataFrame:
     """Normalized quarterly USD statements for build_ttm_financials.
 
     RDQ + 1 calendar day is the earliest availability; absent/invalid RDQ uses
     quarter end + lag_days. Cash flow YTD values are differenced only against
     an adjacent fiscal quarter known by that date. Missing quarters stay NaN.
+    Conflicting company/report-date rows fail by default. Opt-in ``drop``
+    omits every row for an ambiguous period after validity/availability filters;
+    it never chooses a fiscal calendar or removes the company from membership.
+    Callers using this policy must require consecutive quarters for TTM flows.
     """
     first, last = _dates(start, end)
     if lag_days < 1:
         raise ValueError("lag_days must be positive")
+    if duplicate_policy not in {"error", "drop"}:
+        raise ValueError("duplicate_policy must be 'error' or 'drop'")
     members = _members(membership)
     if members.empty:
         return pd.DataFrame()
@@ -384,14 +464,31 @@ def download_fundamentals(client: WRDSClient, membership: pd.DataFrame, start: A
     raw["gvkey"] = raw["gvkey"].astype(str).str.zfill(6)
     raw["datadate"] = pd.to_datetime(raw["datadate"], errors="coerce").dt.normalize()
     raw["rdq"] = pd.to_datetime(raw["rdq"], errors="coerce").dt.normalize()
-    if raw.duplicated(["gvkey", "datadate"]).any():
-        raise RuntimeError("Compustat FUNDQ contains ambiguous duplicate company/quarter rows.")
     numeric = [field for field in fields if field not in {"gvkey", "datadate", "rdq"}]
     raw[numeric] = raw[numeric].apply(pd.to_numeric, errors="coerce")
     valid_rdq = raw["rdq"].notna() & raw["rdq"].ge(raw["datadate"])
     raw["available_date"] = (raw["rdq"] + pd.Timedelta(days=1)).where(valid_rdq, raw["datadate"] + pd.Timedelta(days=lag_days))
     raw["availability_source"] = np.where(valid_rdq, "compustat_rdq_plus_one_day", "end_date_plus_lag")
     raw = raw.loc[raw["available_date"].le(last) & raw["fqtr"].isin([1, 2, 3, 4])].sort_values(["gvkey", "datadate"]).copy()
+    duplicates = raw.duplicated(["gvkey", "datadate"], keep=False)
+    conflicts = raw.loc[duplicates].copy()
+    ambiguity_summary = {
+        "policy": duplicate_policy,
+        "valid_available_rows_before_policy": len(raw),
+        "ambiguous_rows": len(conflicts),
+        "ambiguous_periods": len(conflicts[["gvkey", "datadate"]].drop_duplicates()),
+        "affected_companies": int(conflicts.gvkey.nunique()),
+        "exact_duplicate_excess_rows": int(conflicts.duplicated().sum()),
+        "omitted_rows": len(conflicts) if duplicate_policy == "drop" else 0,
+        "omitted_companies_from_price_universe": 0,
+        "audit_stage": "after valid fiscal quarter and known-by-end availability filters",
+    }
+    if ambiguity_audit is not None:
+        ambiguity_audit(conflicts.assign(source=SOURCE, ambiguity_policy=duplicate_policy))
+    if duplicates.any():
+        if duplicate_policy == "error":
+            raise RuntimeError("Compustat FUNDQ contains ambiguous duplicate company/quarter rows.")
+        raw = raw.loc[~duplicates].copy()
     groups = raw.groupby(["gvkey", "fyearq"], sort=False)
     previous_quarter = groups["fqtr"].shift()
     previous_availability = groups["available_date"].shift()
@@ -427,4 +524,5 @@ def download_fundamentals(client: WRDSClient, membership: pd.DataFrame, start: A
     # Source provenance lives in attrs and caller cache metadata, avoiding string factors.
     out.attrs["source"] = SOURCE
     out.attrs["restatement_policy"] = "current_standardized_history_not_as_reported_vintages"
+    out.attrs["ambiguity_audit"] = ambiguity_summary
     return out.sort_values(["ticker", "available_date", "end_date"]).reset_index(drop=True)

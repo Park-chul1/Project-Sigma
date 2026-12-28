@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "created_on": "2026-12-01",
+  "status": "PROVISIONAL_CURRENT_STOCK_SCREEN_NOT_VALIDATED_STRATEGY",
+  "rules_fixed_before_viewing_filtered_ranking": true,
+  "ranking_source": "reports/volatility_2025_2026/h20/latest_research_ranking.csv",
+  "ranking_model_refitted": false,
+  "price_as_of": "2026-11-27",
+  "decision_review_date": "2026-12-01",
+  "min_raw_close_usd": 5.0,
+  "min_market_cap_usd": 300000000,
+  "min_mean_20d_dollar_volume_usd": 5000000,
+  "min_median_20d_dollar_volume_usd": 1000000,
+  "min_feature_observed_fraction": 0.8,
+  "required_recent_sessions": 21,
+  "max_zero_return_days_last20": 4,
+  "allowed_security_types": ["0", "F"],
+  "allowed_security_types_note": "Compustat ordinary common shares and ADRs; verify issue-specific type. Unknown type blocks confirmed stock eligibility.",
+  "require_active_security_for_final_trade_eligibility": true,
+  "administrative_status_available_in_local_cache": false,
+  "known_current_event_exclusions": {
+    "006617_01": {"symbol": "DSGR", "reason": "Announced acquisition and merger-related trading-status concern", "source": "https://www.nasdaqtrader.com/TraderNews.aspx?id=ECA2026-880"},
+    "207257_90": {"symbol": "SLN", "reason": "Announced cash acquisition", "source": "https://www.silence-therapeutics.com/investors/press-releases/press-releases-details/2026/Silence-Therapeutics-Enters-into-Agreement-to-be-Acquired-by-Merck-KGaA-Darmstadt-Germany/default.aspx"}
+  },
+  "notes": [
+    "Operational low-price filter, not a legal penny-stock classification.",
+    "Filter the entire existing latest ranked universe before taking top10; never filter only the old top10.",
+    "These thresholds are provisional research constraints, not optimized or historically validated.",
+    "Current metadata/event review is not a historical point-in-time eligibility mask.",
+    "Stock eligibility does not establish listed options, acceptable option spreads or positive expected option P&L.",
+    "Original 53.7 percent event frequency cannot be transferred to the screened universe. Historical screening and model validation remain pending."
+  ]
+}

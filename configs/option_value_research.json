@@ -1,0 +1,150 @@
+{
+  "schema_version": 1,
+  "status": "DESIGN_ONLY_NO_OPTION_PNL_DATA",
+  "purpose": "Test whether contemporaneous option prices understate the value of a precisely specified long-option strategy after trading and financing costs.",
+  "created_on": "2026-12-01",
+  "execution_enabled": false,
+  "actual_option_quotes_loaded": 0,
+  "actual_strategy_pnl": null,
+  "actual_strategy_expected_value": null,
+  "source_access": {
+    "provider": "WRDS OptionMetrics",
+    "effective_access": "DENIED_BY_DATABASE_PERMISSION",
+    "observed_sqlstate": "42501",
+    "evidence": "reports/volatility_2025_2026/strategy_diagnostics/option_backtest_2025/option_table_access_probe.json",
+    "resume_condition": "Authorized actual reads succeed, or equivalent licensed historical quotes and contract metadata are supplied.",
+    "catalog_visibility_is_not_data_access": true,
+    "permission_bypass_allowed": false
+  },
+  "existing_assets": {
+    "preserve_original_models_and_predictions": true,
+    "original_forecast": "H20 regression of log(max(future close-to-close RMS volatility,0.01)/max(past RMS volatility,0.01)); exp(prediction) is a geometric quantity, not expected variance or an option fair value.",
+    "forecast_source": "reports/volatility_2025_2026/h20/walk_forward_predictions.csv",
+    "unhedged_quote_mark_baseline_engine": "reports/volatility_2025_2026/strategy_diagnostics/run_option_baseline.py",
+    "baseline_protocol": "reports/volatility_2025_2026/strategy_diagnostics/option_backtest_2025/frozen_protocol_v3.json",
+    "baseline_status": "Prepared and synthetically checked; no actual option-price backtest has run.",
+    "baseline_compatibility": "Keep the old fixed-top10 baseline unchanged as a comparator. A new all-option-eligible price-aware strategy requires a separate selector and protocol; this design is not implemented by the old engine automatically."
+  },
+  "research_universe": {
+    "selection_domain": "All securities that pass the contemporaneous stock and option eligibility rules, not the old volatility-expansion top10.",
+    "point_in_time_identity": "Issue-specific historical Compustat identifiers joined to date-valid OptionMetrics security-name intervals; never join solely by today's ticker or current CUSIP.",
+    "contract_gate": "Standard matched call/put contracts with the same underlying, strike, expiry and settlement convention; ss_flag=0 and contract_size=100 for the initial US-equity baseline.",
+    "corporate_event_policy": "Use only event information published before the decision. Initial ordinary-volatility research excludes known trading halts, announced cash-merger situations and preferred securities; these can be separate research cohorts later. Do not remove future delistings using hindsight.",
+    "liquidity_gate": "Require valid entry bid/ask and separately pre-registered spread, underlying-liquidity, option-liquidity and quote-age limits. Daily last-trade date does not establish quote freshness. Use volume/open interest only when their publication time is known to precede the decision.",
+    "unfrozen_liquidity_parameters": "BLOCK_SELECTION_UNTIL_DECLARED_ON_DEVELOPMENT_DATA",
+    "prior_event_rate_transfer": "The historical approximately54% expansion frequency is not this filtered universe's event rate and is not an option win probability."
+  },
+  "stages": [
+    {
+      "id": "1_entry_aligned_variance_calibration",
+      "implemented": false,
+      "decision_timing": "Freeze stock features and base forecast at signal close t. Use the next session's option quote snapshot only after that information is available. Do not select strikes using a stock close recorded later than the option snapshot.",
+      "target": "Realized sum of squared log returns over the actual entry-to-exit interval. For next-session-close entry and a20-session holding period, the outcome ends at t+21, not the original t+20.",
+      "label_source": "Recompute entry-aligned labels from adjusted stock prices, or join the next-session row's H20 future-RV label without treating missing eligible rows as zero. Preserve the original model target and outputs.",
+      "calibration_basis": "q_i=max(past_RV_i,0.01)^2*exp(2*pred_log_expansion_i). This is a geometric annualized variance basis, not yet arithmetic expected variance.",
+      "calibration_observation": "a_i=actual_entry_aligned_RV_i^2/q_i, using the unfloored actual outcome. Using actual squared RV avoids treating the model's1% target floor as a genuine positive future-variance floor.",
+      "calibration_estimator": "Estimate the multiplicative conditional mean of a_i using only previously generated out-of-sample predictions with matured entry-aligned outcomes; arithmetic variance estimate=q_new*estimated_conditional_mean(a). This is a calibration hypothesis that must itself be tested.",
+      "maturity_gate": "Every calibration record must have outcome_end strictly earlier than the calibration decision timestamp; every base prediction must have training_label_end strictly earlier than its own forecast timestamp.",
+      "distribution_gate": "Estimate on the relevant historically option-eligible/liquid universe when data permits. A stock-universe-only calibration may be published as a diagnostic but must not be presented as validated option-universe calibration.",
+      "tail_policy": "Report untrimmed arithmetic estimates and tail concentration. Do not silently winsorize residual ratios and call the result an arithmetic expectation. Any robust or capped variant is a separately named estimator.",
+      "dependence_policy": "Use date-grouped diagnostics and blocks at least as long as the holding window; repeated securities and overlapping outcomes are not independent observations.",
+      "unfrozen_calibration_parameters": "Calibration window, buckets, minimum sample counts and uncertainty procedure must be fixed on development data before validation. An unset or insufficient calibration yields NO_VALID_FORECAST, not a neutral or optimistic fill."
+    },
+    {
+      "id": "2_horizon_matched_option_price_screen",
+      "implemented": false,
+      "model_total_variance": "Expected annualized252-session RV squared multiplied by actual holding_sessions/252.",
+      "market_total_variance": "Comparable implied volatility squared multiplied by its verified quote-model year fraction for the same start/end interval. Preserve the source IV convention; do not mix252-session and365-calendar annualization without conversion to integrated variance.",
+      "maturity_gate": "Require matching forecast and market horizons. Constant-maturity screening may interpolate total implied variance between two valid bracketing maturities at the same quote time and comparable moneyness; do not interpolate volatility directly or extrapolate absent maturities.",
+      "quote_gate": "Both legs' quotes must be finite, same-day and correctly timestamped;0<=bid<=ask and ask>0 at entry. Missing or crossed quotes reject a candidate. Timestamp/depth limitations downgrade EOD data to a quote-mark experiment, not executable fills.",
+      "iv_gate": "Require finite positive IV with documented model, price side and conventions. A vendor midpoint-IV estimate is a midpoint screening proxy; it is not the buy-side IV at the ask. Ask-side inversion requires an appropriate American-option model, contemporaneous underlying price, rates and dividend inputs.",
+      "score": "model_total_variance-market_total_variance, with forecast uncertainty reported separately.",
+      "interpretation": "A positive difference identifies a variance-price disagreement for investigation. It is not an arbitrage, monetary expected return, or proof that a particular option is undervalued.",
+      "contract_horizon_warning": "A20-session constant-maturity screen does not value a contract expiring after that holding window. Such a contract retains time value and future-IV exposure at exit; do not compare its full-expiry IV directly with the H20 forecast."
+    },
+    {
+      "id": "3_actual_quote_pnl_benchmark",
+      "implemented": "Existing unhedged fixed-top10 baseline only; price-aware all-universe variant is not implemented.",
+      "baseline_trade": "Long one call and one put with matched standard terms; signal-close-near-ATM strike chosen without using a later stock close. Enter at the next-session recorded asks and close20trading sessions later at recorded bids.",
+      "expiry_rule": "Use the previously frozen baseline expiry interval of exit_date+7 through exit_date+35calendar days. This is a benchmark rule, not a demonstrated optimum or an IV-horizon match.",
+      "costs": "Quoted spread is already included in ask-entry/bid-exit P&L. Add commissions, additional slippage and market impact separately without double counting. Any hedge variant also needs financing, stock borrow, dividend cash flows and hedge trading costs.",
+      "identity_gate": "Freeze chosen option IDs using entry information only. Track contract size, deliverables/special-settlement flag, strike, expiry, adjustment factor and corporate actions through exit. Never switch to a different contract using future knowledge.",
+      "missingness_gate": "No eligible entry leaves a cash slot. Missing exit or unmodeled post-entry adjustment remains unknown P&L; do not delete the position or impute an observed zero. Report missingness and separate zero-recovery stress results.",
+      "capital_gate": "Explicit cash budget, position sizing, whole-contract feasibility, commissions, settlement and daily mark-to-market accounting must be supplied for a tradable portfolio claim. Fractional-contract equal-budget marks remain research normalization only.",
+      "strategy_limit": "Unhedged straddle P&L depends on terminal displacement, IV changes and remaining time, so higher realized path volatility need not yield a gain.",
+      "delta_hedged_extension": "Not implemented. Requires dated option Greeks, synchronized underlying trade/quote prices, pre-registered rehedge rules, financing/borrow/dividend handling and hedge costs. Do not infer hedged P&L from the variance gap alone."
+    },
+    {
+      "id": "4_past_only_net_pnl_calibration_and_selection",
+      "implemented": false,
+      "training_target": "Actual after-cost P&L or cash-return of the fixed strategy, including downside and missing-outcome accounting; not the1.5x-volatility event.",
+      "inputs": "Only decision-time variables such as calibrated variance disagreement, option premium/IV and term structure, spread, liquidity, remaining maturity and permitted stock features.",
+      "training_gate": "Only trades with outcomes matured before the new decision may train or calibrate expected net P&L. Fit all transforms, thresholds and uncertainty estimates within the historical development window.",
+      "selection_gate": "Select at most10 candidates only when a separately validated model has a positive conservative after-cost expected-return bound under the frozen cost model. Without that validation, emit research scores and NO_VALIDATED_TRADE, not buy instructions.",
+      "cash_rule": "If fewer than10 candidates pass, keep remaining budget in cash. Do not force ten trades or automatically add ten full positions every day.",
+      "concentration_gate": "Pre-register per-underlying, correlated-sector, total premium and simultaneous-position limits. Account for overlapping exposure and all active positions, not isolated paper trades.",
+      "unfrozen_selection_parameters": "Risk budget, minimum calibrated edge, uncertainty level, concentration limits and rebalance rule must be fixed on development data before a final evaluation."
+    }
+  ],
+  "validation": {
+    "historical_order": "Walk forward through historical decisions, purge immature holding-period outcomes and fit every preprocessing/calibration step only on earlier data.",
+    "development_status": "2025 and2026 volatility results have already been inspected. Any new option strategy designed using them is development/exploratory evidence, not a pristine final holdout.",
+    "final_validation": "Freeze the full strategy after development; evaluate on genuinely unused option outcomes or subsequently arriving data. Do not repeatedly tune on the final period.",
+    "comparators": [
+      "Original volatility-expansion ranking with the same execution/eligibility rules",
+      "Price-only forecast versus full47-feature forecast",
+      "A contemporaneous liquid-option-universe baseline with matched maturity and costs",
+      "Price-aware variance screen versus subsequent empirically calibrated net-P&L selection"
+    ],
+    "reported_metrics": [
+      "Selected, eligible, entered, known-exit and unresolved counts",
+      "After-cost average and median trade cash return; win frequency and payoff ratio",
+      "Daily marked portfolio returns, drawdown, turnover, premium at risk and concentration",
+      "Date-block uncertainty intervals and cost/slippage stress",
+      "Performance by year, volatility regime, liquidity and corporate-event category",
+      "Calibration error and tail concentration of the expected-variance and net-P&L models"
+    ],
+    "required_behavior_checks": [
+      "Changing future prices, option exits or future eligibility cannot change earlier selections",
+      "Forecast, quote and calibration timestamps enforce maturity and no-lookahead gates",
+      "20-session forecasts cannot pass a different-expiry comparison without an explicit horizon transformation",
+      "Standard-deviation versus variance and252-session versus calendar-year units are checked",
+      "The1% target floor is not silently treated as realized future variance",
+      "Missing exit differs from an observed zero bid; unknown outcomes block exact full-return claims",
+      "Spread and commission costs are counted once; budget accounting includes actual cash flows",
+      "Fewer than10 valid positive-edge candidates leaves cash rather than replacement by unvalidated trades"
+    ]
+  },
+  "bounded_memory_design": {
+    "status": "Planned limits, not a measured new workflow benchmark",
+    "workers": 1,
+    "blas_threads": 1,
+    "projected_parquet_batch_rows": 65536,
+    "prediction_csv_chunk_rows": 100000,
+    "option_fetch_scope": "Only required securities, dates, maturities and columns; process dates/months sequentially and cache to SSD.",
+    "option_research_process_rss_limit_mib": 3072,
+    "system_available_memory_reserve_mib": 1024,
+    "checkpoint_policy": "Write per-stage inputs, hashes, date ranges, counts and completion state atomically; resume without rerunning completed model fits.",
+    "limit_behavior": "Stop the current research stage with a clear status when memory/data gates fail. Do not weaken numerical precision or silently change model settings to finish."
+  },
+  "not_implemented": [
+    "Entry-aligned arithmetic variance calibration",
+    "Horizon-matched option-IV construction and ask-side IV inversion",
+    "All-option-eligible-universe candidate selection",
+    "Price-aware actual option P&L backtest",
+    "Delta-hedged trading simulation",
+    "Past-only after-cost P&L calibration and validated positive-edge trading",
+    "Live or paper broker order submission"
+  ],
+  "no_claims": [
+    "No synthetic option prices are substituted for unavailable market quotes.",
+    "No actual option P&L, current undervalued-option list or positive expected return has been established.",
+    "A volatility prediction plugged into Black-Scholes is not treated as a validated American-option fair price.",
+    "Provider permission failure is not a RAM or server-capacity problem."
+  ],
+  "references": [
+    "https://www.optionseducation.org/strategies/all-strategies/long-straddle",
+    "https://cdn.cboe.com/resources/indices/documents/GAMMA_Methodology.pdf",
+    "https://optionmetrics.com/data-products/"
+  ]
+}

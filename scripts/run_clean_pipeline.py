@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import gc
+import json
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import pandas as pd
@@ -13,7 +16,7 @@ if str(ROOT) not in sys.path:
 
 from factor_pipeline.wrds_client import (
     WRDSClient, download_nasdaq_membership, download_security_metadata,
-    download_daily_bars, download_fundamentals,
+    download_daily_bars, download_fundamentals, iter_daily_bars, merge_price_processing,
 )
 from factor_pipeline.universe import (
     build_nasdaq_membership_mask, exclude_bottom_market_cap, validate_wrds_source,
@@ -33,6 +36,10 @@ def parse_args():
     p.add_argument("--wrds-username", default=None, help="WRDS username; defaults to WRDS_USERNAME")
     p.add_argument("--out-dir", default="data/processed_wrds")
     p.add_argument("--cache-dir", default="data/cache_wrds")
+    p.add_argument("--data-only", action="store_true",
+                   help="Save WRDS source data and TTM fundamentals for research, without return-factor estimation; use a new output directory")
+    p.add_argument("--stream-daily-bars", action="store_true",
+                   help="With --data-only, normalize one company batch at a time and sort monthly on disk instead of retaining full daily history in RAM")
     p.add_argument("--min-names", type=int, default=30)
     p.add_argument("--ridge", default="1e-4",
                    help="Fixed ridge lambda, or 'auto' to select lambda date-by-date with GCV")
@@ -55,6 +62,8 @@ def parse_args():
     p.add_argument("--financial-lag-days", type=int, default=60, help="Availability lag when Compustat rdq is missing")
     p.add_argument("--ttm-min-quarters", type=int, default=4,
                    help="Minimum quarterly rows required to build a TTM flow value")
+    p.add_argument("--ambiguous-fundamentals", choices=["error", "drop"], default="error",
+                   help="Reject conflicting company/report periods (default), or audit and omit all rows for those periods with strict consecutive-quarter TTM")
     p.add_argument("--min-factor-coverage", type=float, default=0.02, help="Drop factors with lower processed finite coverage")
     p.add_argument("--max-factor-corr", type=float, default=0.999,
                    help="Drop later factors whose abs correlation with an earlier kept factor is at least this value; use 0 to disable")
@@ -79,6 +88,114 @@ def parse_ridge_grid(value: str | None) -> list[float] | None:
     return [float(x.strip()) for x in value.split(",") if x.strip()]
 
 
+def _progress(message: str) -> None:
+    print(f"[WRDS pipeline] {message}", file=sys.stderr, flush=True)
+
+
+def _save_source_data(out_dir, membership, bars, fin_flat, tickers_df, dates, min_quarters,
+                      require_consecutive_quarters=False):
+    membership.to_parquet(out_dir / "nasdaq_membership.parquet", index=False)
+    if bars is not None:
+        bars.to_parquet(out_dir / "daily_bars.parquet", index=False)
+    if not fin_flat.empty:
+        fin_flat.to_parquet(out_dir / "financials_flat.parquet", index=False)
+    else:
+        (out_dir / "financials_flat.parquet").unlink(missing_ok=True)
+    _progress(f"Building TTM fundamentals from {len(fin_flat):,} quarterly rows")
+    fin_model = build_ttm_financials(fin_flat, min_quarters=min_quarters,
+                                   require_consecutive_quarters=require_consecutive_quarters)
+    if not fin_model.empty:
+        fin_model.to_parquet(out_dir / "financials_ttm.parquet", index=False)
+    else:
+        (out_dir / "financials_ttm.parquet").unlink(missing_ok=True)
+    tickers_df.to_csv(out_dir / "tickers.csv", index=False)
+    pd.DataFrame({"date": dates}).to_csv(out_dir / "dates.csv", index=False)
+    return fin_model
+
+
+def _stream_daily_bars(client, membership, start, end, out_dir):
+    """Bound RAM by a company batch/month, preserving globally sorted output.
+
+    Stage on the output filesystem (not a potentially RAM-backed /tmp). Only
+    publish the final parquet after every batch, validation and monthly sort
+    succeeds. A failed run leaves the query caches and any prior output intact.
+    """
+    import pyarrow as pa
+    import pyarrow.dataset as ds
+    import pyarrow.parquet as pq
+
+    rows, usable_rows = 0, 0
+    dates, audits, schemas = set(), [], []
+    with TemporaryDirectory(prefix=".daily-bars-", dir=out_dir) as work:
+        stage = Path(work) / "batches"
+        stage.mkdir()
+        for number, batch in enumerate(iter_daily_bars(client, membership, start, end), 1):
+            validate_wrds_source(batch, "Daily bars")
+            usable = np.ones(len(batch), dtype=bool)
+            for field in ("adj_close", "volume", "market_cap"):
+                values = pd.to_numeric(batch[field], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+                usable &= np.isfinite(values) & (values > 0)
+            usable_rows += int(usable.sum())
+            rows += len(batch)
+            dates.update(pd.to_datetime(batch["date"]).dt.normalize().unique())
+            audits.append(batch.attrs.get("price_processing", {}))
+            table = pa.Table.from_pandas(batch, preserve_index=False).replace_schema_metadata(None)
+            schemas.append(table.schema)
+            pq.write_table(table, stage / f"batch-{number:04d}.parquet", row_group_size=32768)
+            _progress(f"Staged daily batch {number}: {len(batch):,} rows; total {rows:,}")
+            del batch, table, usable, values
+            gc.collect()
+            pa.default_memory_pool().release_unused()
+        if not usable_rows:
+            raise ValueError("No source rows with positive finite adjusted close, volume and market cap; inspect source price normalization before saving research inputs")
+        axis = pd.DatetimeIndex(sorted(dates), name="date")
+        price_processing = merge_price_processing(audits)
+        schema = pa.unify_schemas(schemas, promote_options="permissive")
+        dataset = ds.dataset(stage, format="parquet", schema=schema)
+        schema = schema.with_metadata({
+            b"PANDAS_ATTRS": json.dumps({"price_processing": price_processing}).encode("utf-8"),
+        })
+        temporary = Path(work) / "daily_bars.parquet"
+        written = 0
+        with pq.ParquetWriter(temporary, schema) as writer:
+            for month in axis.to_period("M").unique():
+                first, after = month.start_time, (month + 1).start_time
+                scanner = dataset.scanner(
+                    filter=(ds.field("date") >= first.to_pydatetime()) & (ds.field("date") < after.to_pydatetime()),
+                    use_threads=False, batch_readahead=1, fragment_readahead=1,
+                )
+                table = scanner.to_table()
+                frame = table.to_pandas().sort_values(["date", "ticker"]).reset_index(drop=True)
+                del table, scanner
+                if frame.duplicated(["date", "ticker"]).any():
+                    raise ValueError("Duplicate security/date bars across daily batches")
+                table = pa.Table.from_pandas(frame, schema=schema, preserve_index=False)
+                writer.write_table(table, row_group_size=32768)
+                written += len(frame)
+                if month.month in (6, 12) or month == axis[-1].to_period("M"):
+                    _progress(f"Sorted daily bars through {month}: {written:,}/{rows:,} rows")
+                del frame, table
+                gc.collect()
+                pa.default_memory_pool().release_unused()
+        if written != rows:
+            raise ValueError(f"Daily streaming row count changed: {rows} -> {written}")
+        temporary.replace(out_dir / "daily_bars.parquet")
+    return rows, axis, price_processing
+
+
+def _fundamental_policy_summary(fin_flat, fin_model, strict_ttm):
+    return {
+        "ambiguity": fin_flat.attrs.get("ambiguity_audit", {}),
+        "ambiguity_audit_file": "financials_ambiguous_periods.csv",
+        "require_consecutive_quarters": strict_ttm,
+        "ttm_rule": ("Four consecutive fiscal quarters and adjacent period-end gaps of 80–105 days; incomplete windows remain missing."
+                     if strict_ttm else "Existing latest-four-known-quarter rule."),
+        "ttm_continuity_audit": fin_model.attrs.get("ttm_continuity_audit", {}),
+        "daily_missing_values": "Existing fieldwise forward-fill retains prior known values when a newer field is missing; no newly invented values.",
+        "universe": "Ambiguous financial periods do not remove companies or their price observations.",
+    }
+
+
 def main():
     args = parse_args()
     if pd.Timestamp(args.start) > pd.Timestamp(args.end):
@@ -88,7 +205,18 @@ def main():
     if args.financial_lag_days < 1 or args.financial_lookback_days < 0:
         raise ValueError("financial lag must be positive and lookback nonnegative")
     out_dir = Path(args.out_dir)
+    if args.stream_daily_bars and not args.data_only:
+        raise ValueError("--stream-daily-bars requires --data-only")
+    if args.data_only:
+        if args.run_diagnostics:
+            raise ValueError("--data-only cannot run return-factor diagnostics")
+        # A source refresh must never make old return-factor arrays appear current.
+        if (out_dir / "pipeline_summary.json").exists() or any(out_dir.glob("*.npy")):
+            raise ValueError("--data-only requires a new output directory without a completed summary or model arrays")
     out_dir.mkdir(parents=True, exist_ok=True)
+    strict_ttm = args.ambiguous_fundamentals == "drop"
+    if strict_ttm and args.ttm_min_quarters != 4:
+        raise ValueError("--ambiguous-fundamentals drop requires --ttm-min-quarters 4")
     financial_report_start = (
         pd.Timestamp(args.start) - pd.Timedelta(days=args.financial_lookback_days)
     ).date().isoformat()
@@ -97,20 +225,81 @@ def main():
         cache_dir=Path(args.cache_dir),
         use_cache=not args.no_cache,
     ) as client:
+        _progress(f"Loading historical NASDAQ membership for {args.start} through {args.end}")
         membership = download_nasdaq_membership(client, args.start, args.end)
         validate_wrds_source(membership, "NASDAQ membership")
+        _progress(f"Loading security metadata for {len(membership):,} membership intervals")
         tickers_df = download_security_metadata(client, membership)
         validate_wrds_source(tickers_df, "Security metadata")
         tickers_df = tickers_df.sort_values("ticker").reset_index(drop=True)
         tickers = tickers_df["ticker"].astype(str).tolist()
         if len(tickers) != len(set(tickers)):
             raise ValueError("WRDS security identifiers must be unique")
-        bars = download_daily_bars(client, membership, args.start, args.end)
-        validate_wrds_source(bars, "Daily bars")
+        _progress(f"Loading daily bars for {len(tickers):,} historical securities")
+        if args.stream_daily_bars:
+            n_daily_rows, dates, price_processing = _stream_daily_bars(
+                client, membership, args.start, args.end, out_dir)
+            bars = None
+        else:
+            bars = download_daily_bars(client, membership, args.start, args.end)
+            validate_wrds_source(bars, "Daily bars")
+            n_daily_rows = len(bars)
+            price_processing = bars.attrs.get("price_processing", {})
+        if args.data_only and bars is not None:
+            usable = np.ones(len(bars), dtype=bool)
+            for field in ("adj_close", "volume", "market_cap"):
+                values = pd.to_numeric(bars[field], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+                usable &= np.isfinite(values) & (values > 0)
+            if not usable.any():
+                raise ValueError("No source rows with positive finite adjusted close, volume and market cap; inspect source price normalization before saving research inputs")
+            del usable, values
+        _progress(f"Loaded {n_daily_rows:,} daily rows; loading quarterly fundamentals")
         fin_flat = download_fundamentals(
             client, membership, financial_report_start, args.end,
             lag_days=args.financial_lag_days,
+            duplicate_policy=args.ambiguous_fundamentals,
+            ambiguity_audit=lambda frame: frame.to_csv(out_dir / "financials_ambiguous_periods.csv", index=False),
         )
+        audit = fin_flat.attrs.get("ambiguity_audit", {})
+        _progress(f"Financial ambiguity policy={args.ambiguous_fundamentals}: {audit.get('omitted_rows', 0):,} rows omitted from {audit.get('ambiguous_periods', 0):,} ambiguous periods")
+
+    if args.data_only:
+        if fin_flat.empty:
+            raise ValueError("Data-only research inputs require nonempty quarterly fundamentals")
+        # Match bars_long_to_panel's observed-session axis without allocating its
+        # many dense date x security price matrices.
+        if bars is not None:
+            dates = pd.DatetimeIndex(sorted(pd.to_datetime(bars["date"]).dt.normalize().unique()), name="date")
+        fin_model = _save_source_data(
+            out_dir, membership, bars, fin_flat, tickers_df, dates, args.ttm_min_quarters,
+            require_consecutive_quarters=strict_ttm,
+        )
+        if fin_model.empty:
+            raise ValueError("Data-only research inputs require nonempty TTM fundamentals")
+        save_json({
+            "artifact_scope": "research_source_data_only",
+            "data_policy": {
+                "source": "compustat_wrds",
+                "prices": "Compustat sec_dprc through WRDS; split-adjusted daily OHLC/volume with separate raw prices and same-day market_cap.",
+                "fundamentals": "Compustat fundq; reported availability plus lag fallback; quarterly flows converted to trailing four quarters. Standard Compustat may contain restatements and is not a vintage filing database.",
+                "universe": "All Compustat-covered historical NASDAQ securities (EXCHG=14); no current-active-only filter or fixed top-N selection.",
+                "bottom_market_cap_fraction": 0.20,
+                "filter_application": "Source data retain all historical issues and bars; research runners reconstruct per-date membership, capitalization and tradability masks.",
+                "cache": "Only query-keyed Compustat/WRDS caches; old vendor caches are never reused.",
+            },
+            "params": vars(args),
+            "n_dates": len(dates),
+            "n_tickers": len(tickers),
+            "n_daily_rows": n_daily_rows,
+            "n_membership_intervals": len(membership),
+            "n_financial_rows_flat": len(fin_flat),
+            "n_financial_rows_model": len(fin_model),
+            "price_processing": price_processing,
+            "financial_processing": _fundamental_policy_summary(fin_flat, fin_model, strict_ttm),
+            "return_factor_estimation_performed": False,
+        }, out_dir / "pipeline_summary.json")
+        _progress(f"Saved research source data: {len(dates):,} sessions, {len(tickers):,} securities to {out_dir}")
+        return
 
     panel = bars_long_to_panel(bars, tickers=tickers)
     dates = panel["adj_close"].index
@@ -127,17 +316,10 @@ def main():
     if not tradable_mask.any():
         raise ValueError("No eligible NASDAQ securities after market-cap and tradability filters")
 
-    membership.to_parquet(out_dir / "nasdaq_membership.parquet", index=False)
-    bars.to_parquet(out_dir / "daily_bars.parquet", index=False)
-    if not fin_flat.empty:
-        fin_flat.to_parquet(out_dir / "financials_flat.parquet", index=False)
-    else:
-        (out_dir / "financials_flat.parquet").unlink(missing_ok=True)
-    fin_model = build_ttm_financials(fin_flat, min_quarters=args.ttm_min_quarters)
-    if not fin_model.empty:
-        fin_model.to_parquet(out_dir / "financials_ttm.parquet", index=False)
-    else:
-        (out_dir / "financials_ttm.parquet").unlink(missing_ok=True)
+    fin_model = _save_source_data(
+        out_dir, membership, bars, fin_flat, tickers_df, dates, args.ttm_min_quarters,
+        require_consecutive_quarters=strict_ttm,
+    )
     fund_daily = fundamentals_to_daily(fin_model, dates, tickers) if not fin_model.empty else {}
 
     pv_factors = build_price_volume_factors(panel)
@@ -192,8 +374,6 @@ def main():
     # They must be regenerated from the newly estimated factors.
     for name in ("weights.npy", "positions.npy", "scores.npy", "f_pred.npy"):
         (out_dir / name).unlink(missing_ok=True)
-    tickers_df.to_csv(out_dir / "tickers.csv", index=False)
-    pd.DataFrame({"date": dates}).to_csv(out_dir / "dates.csv", index=False)
     pd.DataFrame({"factor": factor_names}).to_csv(out_dir / "factor_names.csv", index=False)
     factor_diagnostics(factors).to_csv(out_dir / "factor_diagnostics_raw.csv", index=False)
     preprocess_diag.to_csv(out_dir / "factor_diagnostics_preprocessed.csv", index=False)
@@ -231,6 +411,8 @@ def main():
         "n_membership_intervals": int(len(membership)),
         "n_financial_rows_flat": int(len(fin_flat)),
         "n_financial_rows_model": int(len(fin_model)),
+        "price_processing": bars.attrs.get("price_processing", {}),
+        "financial_processing": _fundamental_policy_summary(fin_flat, fin_model, strict_ttm),
         "n_factors_raw": len(factors),
         "n_factors_kept": len(factor_names),
         "n_factors": len(factor_names),

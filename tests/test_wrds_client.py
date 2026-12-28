@@ -8,7 +8,8 @@ import pytest
 
 from factor_pipeline.wrds_client import (
     SOURCE, WRDSClient, download_daily_bars, download_fundamentals,
-    download_nasdaq_membership, download_security_metadata,
+    download_nasdaq_membership, download_security_metadata, iter_daily_bars,
+    merge_price_processing,
 )
 
 
@@ -82,6 +83,147 @@ def test_daily_bars_adjust_prices_and_volume_but_not_market_cap():
     assert "sec_dtrt" in client.calls[0][0]
 
 
+@pytest.mark.parametrize("unit,currency,expected_raw", [
+    (None, "USD", 100.), (np.nan, "USD", 100.), (100., "USD", 1.),
+    (0., "USD", None), (-1., "USD", None), (np.inf, "USD", None),
+    ("malformed", "USD", None), (None, "EUR", None),
+])
+def test_north_america_usd_unit_fallback_is_narrow_and_preserves_observed_units(unit, currency, expected_raw):
+    row = {"gvkey": "001234", "iid": "01", "date": "2024-01-02", "prcod": 98, "prchd": 104, "prcld": 97, "prccd": 100,
+           "ajexdi": 2, "cshtrd": 1000, "cshoc": 1_000_000, "qunit": unit, "curcdd": currency,
+           "trfd": 1.2, "adrrc": None, "tpci": "0"}
+    out = download_daily_bars(FakeClient(pd.DataFrame([row])), members(), "2024-01-01", "2024-01-31")
+    result = out.iloc[0]
+    if expected_raw is None:
+        assert pd.isna(result.raw_close) and pd.isna(result.market_cap)
+    else:
+        assert result.raw_close == expected_raw and result.adj_close == expected_raw / 2
+        assert result.market_cap == expected_raw * 1_000_000
+    fallback = bool(pd.isna(unit) and currency == "USD")
+    assert result.quotation_unit_native_usd_fallback == fallback
+    assert out.attrs["price_processing"]["native_usd_unit_fallback_rows"] == int(fallback)
+    if unit == 100:
+        assert result.qunit == result.quotation_unit_used == 100
+    if fallback:
+        assert pd.isna(result.qunit) and result.quotation_unit_used == 1
+
+
+def test_native_unit_fallback_never_fills_missing_or_nonpositive_source_prices():
+    row = {"gvkey": "001234", "iid": "01", "date": "2024-01-02", "prcod": 0, "prchd": -1, "prcld": None, "prccd": None,
+           "ajexdi": 2, "cshtrd": 1000, "cshoc": 1_000_000, "qunit": None, "curcdd": "USD",
+           "trfd": 1.2, "adrrc": None, "tpci": "0"}
+    out = download_daily_bars(FakeClient(pd.DataFrame([row])), members(), "2024-01-01", "2024-01-31")
+    assert out[["raw_open", "raw_high", "raw_low", "raw_close", "adj_close", "market_cap"]].isna().all().all()
+    assert out.iloc[0].quotation_unit_native_usd_fallback
+
+
+def _daily_stream_fixture():
+    membership = pd.DataFrame([
+        {"gvkey": f"{i:06d}", "iid": "01", "symbol": f"S{i}"} for i in range(251)
+    ])
+    rows = []
+    for i in range(251):
+        for date in ("2024-01-03", "2024-01-02"):
+            rows.append({
+                "gvkey": f"{i:06d}", "iid": "01", "date": date,
+                "prcod": 98., "prchd": 104., "prcld": 97., "prccd": 100.,
+                "ajexdi": 2., "cshtrd": 1000., "cshoc": 1_000_000.,
+                "qunit": [None, 1., 100., 0., "malformed"][i % 5],
+                "curcdd": "USD", "trfd": 1.2,
+                "adrrc": 2. if i % 2 else None, "tpci": "F" if i % 2 else "0",
+            })
+    rows.append(dict(rows[0], iid="02"))  # Exclude another issue of a queried company.
+    return membership, pd.DataFrame(rows)
+
+
+class PartitionedDailyClient(FakeClient):
+    def query(self, sql, params=None):
+        self.calls.append((sql, params))
+        return self.rows.loc[self.rows.gvkey.isin(params["gvkeys"])].copy()
+
+
+def test_daily_stream_matches_whole_history_normalization_and_audit():
+    import hashlib
+    from factor_pipeline.wrds_client import _members, _normalize_daily_bars
+
+    membership, raw = _daily_stream_fixture()
+    # Normalize one combined history as the pre-streaming collector did. Company
+    # boundaries must not change any value, dtype, ordering or aggregate audit.
+    expected = _normalize_daily_bars(raw, _members(membership))
+    client = PartitionedDailyClient(raw)
+    actual = download_daily_bars(client, membership, "2024-01-01", "2024-01-31")
+    pd.testing.assert_frame_equal(actual, expected, check_exact=True)
+    assert actual.attrs == expected.attrs
+    assert [len(params["gvkeys"]) for _, params in client.calls] == [250, 1]
+    for sql, params in client.calls:
+        # Query whitespace is part of the persisted cache identity. Pin the
+        # pre-streaming query so a refactor cannot discard completed downloads.
+        assert hashlib.sha256(sql.encode()).hexdigest() == "09161d951a907c4ab7562611e5725afae58de37eb1bac356c69cfc789606d00f"
+        assert params["start"] == "2024-01-01" and params["end"] == "2024-01-31"
+    counts = actual.attrs["price_processing"]
+    assert counts["source_rows"] == 502
+    assert counts["native_usd_unit_fallback_rows"] == 102
+    assert counts["observed_valid_quotation_unit_rows"] == 200
+    assert counts["explicit_invalid_quotation_unit_rows"] == 200
+
+
+def test_daily_stream_queries_lazily_and_releases_previous_batches():
+    import weakref
+
+    membership, raw = _daily_stream_fixture()
+    raw_refs, normalized_refs = [], []
+
+    class ReleasingClient(PartitionedDailyClient):
+        def query(self, sql, params=None):
+            assert all(ref() is None for ref in raw_refs + normalized_refs)
+            batch = super().query(sql, params)
+            raw_refs.append(weakref.ref(batch))
+            return batch
+
+    client = ReleasingClient(raw)
+    stream = iter_daily_bars(client, membership, "2024-01-01", "2024-01-31")
+    assert client.calls == []
+    first = next(stream)
+    assert len(client.calls) == 1 and len(first) == 500
+    assert raw_refs[0]() is None
+    normalized_refs.append(weakref.ref(first))
+    del first
+    second = next(stream)
+    assert len(client.calls) == 2 and len(second) == 2
+    assert all(ref() is None for ref in raw_refs + normalized_refs)
+    with pytest.raises(StopIteration):
+        next(stream)
+
+
+def test_daily_stream_rejects_duplicates_and_cross_partition_rows():
+    membership, raw = _daily_stream_fixture()
+    duplicated = pd.concat([raw, raw.iloc[[0]]], ignore_index=True)
+    with pytest.raises(RuntimeError, match="duplicate issue/date"):
+        next(iter_daily_bars(PartitionedDailyClient(duplicated), membership, "2024-01-01", "2024-01-31"))
+    # A broken query/cache client must not allow the same company to be emitted
+    # from two partitions, bypassing per-batch duplicate validation.
+    with pytest.raises(RuntimeError, match="outside its requested batch"):
+        next(iter_daily_bars(FakeClient(raw), membership, "2024-01-01", "2024-01-31"))
+
+
+def test_daily_stream_empty_membership_and_missing_source_rows():
+    client = FakeClient(pd.DataFrame())
+    assert list(iter_daily_bars(client, pd.DataFrame(), "2024-01-01", "2024-01-31")) == []
+    assert client.calls == []
+    with pytest.raises(RuntimeError, match="No USD daily bars"):
+        list(iter_daily_bars(client, members(), "2024-01-01", "2024-01-31"))
+
+
+def test_price_processing_merge_preserves_policies_and_rejects_conflicts():
+    first = {"source_rows": 3, "quotation_unit_policy": "unchanged"}
+    second = {"source_rows": 5, "quotation_unit_policy": "unchanged"}
+    assert merge_price_processing(iter([first, second])) == dict(first, source_rows=8)
+    assert first["source_rows"] == 3
+    assert merge_price_processing([]) == {}
+    with pytest.raises(ValueError, match="policies"):
+        merge_price_processing([first, dict(second, quotation_unit_policy="different")])
+
+
 def financial_row(quarter, date, rdq, oancfy, capxy, year=2024):
     row = dict(gvkey="001234", datadate=date, rdq=rdq, fyearq=year, fqtr=quarter,
                atq=100, actq=50, ltq=40, lctq=10, seqq=60, ceqq=55, dlttq=15, dlcq=5,
@@ -128,6 +270,60 @@ def test_fundamentals_do_not_use_unreleased_previous_quarter_or_future_reports()
     assert len(out) == 2
     assert out.iloc[0]["end_date"] == pd.Timestamp("2024-06-30")
     assert np.isnan(out.iloc[0]["operating_cash_flow"])
+
+
+def test_ambiguous_fundamental_periods_fail_by_default_and_emit_audit():
+    rows = [financial_row(1, "2024-03-31", "2024-04-25", 8, 2),
+            financial_row(2, "2024-03-31", "2024-04-25", 12, 3)]
+    audits = []
+    with pytest.raises(RuntimeError, match="ambiguous duplicate"):
+        download_fundamentals(FakeClient(pd.DataFrame(rows)), members(), "2024-01-01", "2024-12-31",
+                              ambiguity_audit=audits.append)
+    assert len(audits) == 1 and len(audits[0]) == 2
+    assert audits[0].source.eq(SOURCE).all()
+    assert audits[0].ambiguity_policy.eq("error").all()
+
+
+def test_drop_ambiguous_period_omits_every_variant_and_preserves_other_reports():
+    rows = [financial_row(1, "2024-03-31", "2024-04-25", 8, 2),
+            financial_row(2, "2024-06-30", "2024-07-25", 19, 5),
+            financial_row(1, "2024-06-30", "2024-07-25", 10, 3),
+            financial_row(3, "2024-09-30", "2024-10-25", 30, 9)]
+    audits = []
+    client = FakeClient(pd.DataFrame(rows))
+    out = download_fundamentals(client, members(), "2024-01-01", "2024-12-31",
+                               duplicate_policy="drop", ambiguity_audit=audits.append)
+    assert out.end_date.tolist() == list(pd.to_datetime(["2024-03-31", "2024-09-30"]))
+    assert out.ticker.eq("001234_01").all()  # The company is retained.
+    assert np.isnan(out.iloc[1].operating_cash_flow)  # Never bridge missing Q2 YTD.
+    assert audits[0].fqtr.tolist() == [2, 1]
+    stats = out.attrs["ambiguity_audit"]
+    assert stats["ambiguous_periods"] == stats["affected_companies"] == 1
+    assert stats["omitted_rows"] == 2 and stats["exact_duplicate_excess_rows"] == 0
+    assert stats["omitted_companies_from_price_universe"] == 0
+    default_client = FakeClient(pd.DataFrame(rows[:1]))
+    download_fundamentals(default_client, members(), "2024-01-01", "2024-12-31")
+    assert client.calls == default_client.calls  # Policy never changes SQL/cache identity.
+
+
+def test_duplicate_validation_ignores_invalid_quarters_and_future_releases():
+    rows = [financial_row(1, "2024-03-31", "2024-04-25", 8, 2),
+            financial_row(None, "2024-03-31", "2024-04-25", 12, 3),
+            financial_row(2, "2024-06-30", "2024-07-25", 19, 5),
+            financial_row(1, "2024-06-30", "2025-01-01", 10, 3)]
+    out = download_fundamentals(FakeClient(pd.DataFrame(rows)), members(), "2024-01-01", "2024-12-31")
+    assert len(out) == 2
+    assert out.operating_cash_flow.tolist() == [8e6, 11e6]
+    assert out.attrs["ambiguity_audit"]["ambiguous_rows"] == 0
+
+
+def test_drop_policy_counts_exact_duplicates_without_arbitrary_representative():
+    row = financial_row(1, "2024-03-31", "2024-04-25", 8, 2)
+    rows = [row, row, financial_row(2, "2024-06-30", "2024-07-25", 19, 5)]
+    out = download_fundamentals(FakeClient(pd.DataFrame(rows)), members(), "2024-01-01", "2024-12-31", duplicate_policy="drop")
+    assert len(out) == 1 and out.iloc[0].fiscal_period == "Q2"
+    assert out.attrs["ambiguity_audit"]["exact_duplicate_excess_rows"] == 1
+    assert out.attrs["ambiguity_audit"]["omitted_rows"] == 2
 
 
 def test_cache_is_provider_namespaced_and_query_params_sensitive(tmp_path):

@@ -20,6 +20,8 @@ META_COLS = {
     "fiscal_period",
     "fiscal_year",
     "ttm_quarters_available",
+    "ttm_window_valid",
+    "ttm_continuity_basis",
 }
 
 TTM_FLOW_COLS = [
@@ -120,13 +122,45 @@ def _sum_if_enough(values: list[float], min_count: int) -> float:
     return float(np.nansum(arr))
 
 
-def build_ttm_financials(flat: pd.DataFrame, min_quarters: int = 4) -> pd.DataFrame:
+def _ttm_window_continuity(periods: list[pd.Timestamp], rows: list[pd.Series]) -> tuple[bool, str]:
+    if len(periods) != 4:
+        return False, "insufficient_history"
+    # Normal calendar quarters and 12–15 week fiscal quarters fit this range;
+    # missing quarters and long/short fiscal transition stubs do not.
+    gaps = [(right - left).days for left, right in zip(periods, periods[1:])]
+    if any(gap < 80 or gap > 105 for gap in gaps):
+        return False, "nonquarterly_dates"
+    fiscal = [(row.get("fiscal_year"), row.get("fiscal_period")) for row in rows]
+    if all(pd.isna(year) and pd.isna(period) for year, period in fiscal):
+        return True, "calendar_fallback"
+    ordinals = []
+    for year, period in fiscal:
+        try:
+            numeric_year = float(year)
+        except (TypeError, ValueError):
+            return False, "invalid_fiscal_metadata"
+        quarter = {"Q1": 1, "Q2": 2, "Q3": 3, "Q4": 4}.get(str(period).strip().upper())
+        if not np.isfinite(numeric_year) or numeric_year != int(numeric_year) or quarter is None:
+            return False, "invalid_fiscal_metadata"
+        ordinals.append(4 * int(numeric_year) + quarter)
+    if any(right - left != 1 for left, right in zip(ordinals, ordinals[1:])):
+        return False, "nonconsecutive_fiscal"
+    return True, "fiscal"
+
+
+def build_ttm_financials(flat: pd.DataFrame, min_quarters: int = 4,
+                         require_consecutive_quarters: bool = False) -> pd.DataFrame:
     """Build point-in-time TTM flow fields from quarterly financial rows.
 
     Each output row becomes available on that row's available_date. Flow fields
     such as revenues and net_income are summed over the latest four fiscal
     quarter rows known at that available_date. Balance-sheet fields remain the
     latest reported quarter values.
+
+    Opt-in strict mode requires four consecutive fiscal quarters, checks that
+    adjacent period ends are 80–105 days apart, and marks invalid flow windows
+    missing. Date-only fallback is permitted only if all four reports entirely
+    lack fiscal metadata; partial or malformed metadata is not inferred.
     """
     if flat.empty:
         return pd.DataFrame()
@@ -152,10 +186,16 @@ def build_ttm_financials(flat: pd.DataFrame, min_quarters: int = 4) -> pd.DataFr
             out["source_timeframe"] = row.get("timeframe")
             out["timeframe"] = "ttm_from_quarterly"
             out["ttm_quarters_available"] = len(trailing_ends)
+            window_valid = True
+            if require_consecutive_quarters:
+                window_valid, basis = _ttm_window_continuity(
+                    trailing_ends, [known_by_period[period] for period in trailing_ends])
+                out["ttm_window_valid"] = window_valid
+                out["ttm_continuity_basis"] = basis
 
             for col in TTM_FLOW_COLS:
                 values = [known_by_period[period].get(col, np.nan) for period in trailing_ends]
-                out[col] = _sum_if_enough(values, min_quarters)
+                out[col] = _sum_if_enough(values, min_quarters) if window_valid else np.nan
 
             if np.isfinite(out.get("operating_cash_flow", np.nan)) and np.isfinite(out.get("capex", np.nan)):
                 out["free_cash_flow"] = out["operating_cash_flow"] - abs(out["capex"])
@@ -167,21 +207,39 @@ def build_ttm_financials(flat: pd.DataFrame, min_quarters: int = 4) -> pd.DataFr
     if out.empty:
         return out
     out["available_date"] = pd.to_datetime(out["available_date"]).dt.normalize()
-    return out.sort_values(["ticker", "available_date", "end_date"]).reset_index(drop=True)
+    out = out.sort_values(["ticker", "available_date", "end_date"]).reset_index(drop=True)
+    if require_consecutive_quarters:
+        out.attrs["ttm_continuity_audit"] = {
+            "require_consecutive_quarters": True,
+            "rows": int(len(out)),
+            "valid_windows": int(out.ttm_window_valid.sum()),
+            "invalid_windows": int((~out.ttm_window_valid).sum()),
+            "basis_counts": {str(k): int(v) for k, v in out.ttm_continuity_basis.value_counts().items()},
+            "min_adjacent_days": 80,
+            "max_adjacent_days": 105,
+            "daily_missing_policy": "retain_previous_nonmissing_value",
+        }
+    return out
 
 
 def fundamentals_to_daily(flat: pd.DataFrame, dates: pd.DatetimeIndex, tickers: list[str]) -> dict[str, pd.DataFrame]:
     daily: dict[str, pd.DataFrame] = {}
     value_cols = [c for c in flat.columns if c not in META_COLS]
+    if not value_cols:
+        return daily
+    groups = {ticker: group for ticker, group in flat.groupby("ticker", sort=False)}
     for col in value_cols:
-        wide = pd.DataFrame(index=dates, columns=tickers, dtype=float)
-        for t in tickers:
-            s = flat.loc[flat["ticker"] == t, ["available_date", col]].dropna()
+        values = np.full((len(dates), len(tickers)), np.nan, dtype=float)
+        for j, t in enumerate(tickers):
+            group = groups.get(t)
+            if group is None:
+                continue
+            s = group[["available_date", col]].dropna()
             if s.empty:
                 continue
             series = s.drop_duplicates("available_date", keep="last").set_index("available_date")[col].sort_index()
-            wide[t] = series.reindex(dates, method="ffill")
-        daily[col] = wide
+            values[:, j] = series.reindex(dates, method="ffill").to_numpy()
+        daily[col] = pd.DataFrame(values, index=dates, columns=tickers)
     return daily
 
 
@@ -189,8 +247,14 @@ def build_fundamental_factors(
     fund: dict[str, pd.DataFrame], close: pd.DataFrame,
     market_cap: pd.DataFrame | None = None,
 ) -> dict[str, pd.DataFrame]:
+    empty = None
     def g(name: str) -> pd.DataFrame:
-        return fund.get(name, pd.DataFrame(index=close.index, columns=close.columns, dtype=float))
+        nonlocal empty
+        if name in fund:
+            return fund[name]
+        if empty is None:
+            empty = pd.DataFrame(index=close.index, columns=close.columns, dtype=float)
+        return empty
     shares = g("shares_diluted").where(np.isfinite(g("shares_diluted")), g("shares_basic"))
     market_cap = close * shares if market_cap is None else market_cap.reindex_like(close)
     enterprise_value = market_cap + g("debt") - g("cash")

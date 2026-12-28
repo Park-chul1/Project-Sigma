@@ -1,0 +1,279 @@
+{
+  "schema_version": 1,
+  "purpose": "Licensed historical option quotes and contract history required to test whether a volatility forecast produces positive trading P&L after option prices and costs.",
+  "review_date": "2026-12-01",
+  "access_status": {
+    "provider": "WRDS OptionMetrics",
+    "status": "DENIED_BY_DATABASE_PERMISSION",
+    "actual_access": false,
+    "provider_error_sqlstate": "42501",
+    "evidence_path": "reports/volatility_2025_2026/strategy_diagnostics/option_backtest_2025/option_table_access_probe.json",
+    "evidence_sha256": "6a963c1e2bb9a9edc91bb300768166c43a847f83d20667464e1677155e4398f7",
+    "actual_read_probes": [
+      {
+        "table": "optionm.secnmd",
+        "status": "read_failed",
+        "error": [
+          {
+            "exception_type": "InsufficientPrivilege",
+            "sqlstate": "42501"
+          }
+        ]
+      },
+      {
+        "table": "optionm.opprcd2025",
+        "status": "read_failed",
+        "error": [
+          {
+            "exception_type": "InsufficientPrivilege",
+            "sqlstate": "42501"
+          }
+        ]
+      },
+      {
+        "table": "optionm.secprd2025",
+        "status": "read_failed",
+        "error": [
+          {
+            "exception_type": "InsufficientPrivilege",
+            "sqlstate": "42501"
+          }
+        ]
+      }
+    ],
+    "catalog_visibility_is_not_data_access": true,
+    "option_quotes_obtained": 0,
+    "new_database_queries_in_this_review": 0,
+    "alternative_provider_account_verified": false,
+    "historical_options_connector_found_in_current_tool_metadata": false,
+    "resolution": "Provider-granted entitlement, or equivalently licensed historical files supplied by the user. A local server or more RAM cannot grant provider data permission."
+  },
+  "legitimate_data_routes": [
+    {
+      "route": "WRDS OptionMetrics entitlement",
+      "priority": 1,
+      "reason": "Existing historical stock IDs, query adapters and schema mapping can be reused once actual reads are authorized.",
+      "action": "Confirm the institution/account has IvyDB US access with its WRDS administrator or vendor; then perform a small authorized read before downloading.",
+      "purchase_or_contact_performed": false,
+      "coverage_available_to_this_account": "Not established; actual reads denied. Visible annual tables are not proof of access or completeness.",
+      "source_url": "https://wrds-www.wharton.upenn.edu/documents/1354/OptionMetrics.pdf"
+    },
+    {
+      "route": "OptionMetrics IvyDB US direct licensed files",
+      "priority": 2,
+      "capability": "Historical US equity/index/ETF/ADR option bid/ask, IV/Greeks, underlying prices, stable identifiers and corporate-action/dividend information from 1996.",
+      "limitation": "Obtain license terms, actual delivered dates, snapshot clock and field dictionary. Vendor daily-update claims do not establish this user account coverage.",
+      "source_url": "https://optionmetrics.com/data-products/",
+      "price_verified": false,
+      "account_access_verified": false
+    },
+    {
+      "route": "Cboe DataShop Option EOD Summary",
+      "priority": 3,
+      "capability": "Historical OPRA-listed US option snapshots from January 2012; 15:45 Eastern and EOD NBBO with sizes. Stock/ETF underlying bid/ask included; IV and Greeks are optional additions.",
+      "limitation": "An EOD quote file alone does not establish a complete history of adjusted deliverables, stable security mapping, dividends or rates. Verify reference/corporate-action coverage separately.",
+      "source_url": "https://datashop.cboe.com/option-eod-summary",
+      "price_verified": false,
+      "account_access_verified": false,
+      "purchase_or_contact_performed": false
+    },
+    {
+      "route": "User-provided licensed Parquet/CSV export",
+      "priority": 4,
+      "capability": "Can be adapted if all mandatory fields and provenance validations below pass.",
+      "limitation": "A current option-chain snapshot, screenshot or synthetic price series cannot replace a historical bid/ask panel.",
+      "account_access_verified": null
+    }
+  ],
+  "canonical_datasets": {
+    "contracts": {
+      "key": [
+        "provider",
+        "contract_id",
+        "valid_from"
+      ],
+      "required_fields": [
+        "underlying_security_id",
+        "valid_from",
+        "valid_to",
+        "expiry_datetime",
+        "expiry_timezone",
+        "call_put",
+        "strike",
+        "strike_currency",
+        "exercise_style",
+        "settlement_style",
+        "settlement_timing",
+        "premium_multiplier",
+        "deliverable_definition",
+        "standard_contract_flag"
+      ],
+      "notes": [
+        "Keep vendor raw identifiers alongside the canonical identity. A ticker or strike/expiry tuple alone is not stable through adjustments.",
+        "For standard US equity contracts, verify both the standard-contract flag and the actual multiplier/deliverable. Never infer standardness from a multiplier of 100 alone.",
+        "For OptionMetrics adapters preserve optionid, secid, ss_flag, contract_size, cfadj, strike_price, am_settlement, root, suffix and symbol_flag. Normalize documented strike units explicitly."
+      ]
+    },
+    "quotes": {
+      "key": [
+        "provider",
+        "contract_id",
+        "quote_datetime"
+      ],
+      "required_fields": [
+        "quote_datetime",
+        "quote_timezone",
+        "bid",
+        "ask",
+        "currency",
+        "quote_clock_documentation",
+        "source_dataset_version"
+      ],
+      "recommended_fields": [
+        "bid_size",
+        "ask_size",
+        "underlying_bid",
+        "underlying_ask",
+        "underlying_quote_datetime",
+        "volume",
+        "open_interest",
+        "iv_bid",
+        "iv_ask",
+        "iv_mid",
+        "delta",
+        "gamma",
+        "vega",
+        "theta",
+        "analytics_method",
+        "analytics_available_at"
+      ],
+      "notes": [
+        "Exact timestamps or a documented snapshot clock are mandatory. Date-only EOD data are insufficient to assert synchronized fills.",
+        "IV/Greeks are optional if recomputed consistently using the same dated quotes, exercise convention, rates and as-of dividend assumptions.",
+        "Vendor IV can reflect postprocessed or revised inputs; retain methodology/version and do not silently treat it as an independently observed tradable price.",
+        "The last trade date is not the quote update timestamp. A stale trade does not by itself prove a stale quote, and a recent trade does not prove the recorded quote is executable."
+      ]
+    },
+    "underlying_and_identifiers": {
+      "required_fields": [
+        "underlying_security_id",
+        "quote_or_bar_datetime",
+        "raw_unadjusted_price",
+        "split_adjustment_factor",
+        "historical_identifier",
+        "identifier_valid_from",
+        "identifier_valid_to"
+      ],
+      "recommended_fields": [
+        "bid",
+        "ask",
+        "bid_size",
+        "ask_size",
+        "exchange",
+        "security_type",
+        "listing_status",
+        "delisting_effective_date",
+        "industry"
+      ],
+      "notes": [
+        "Map issue-specific historical CUSIP/other IDs using date-valid intervals. Preserve delisted and renamed securities.",
+        "Do not use a 16:00 official underlying close to select a contract assumed purchased at a 15:59 option quote. Use an earlier known reference or synchronized snapshots."
+      ]
+    },
+    "corporate_actions": {
+      "required_fields": [
+        "underlying_security_id",
+        "action_type",
+        "known_at",
+        "effective_at",
+        "old_contract_id",
+        "new_contract_id_or_mapping",
+        "old_deliverable",
+        "new_deliverable",
+        "cash_component",
+        "source_reference"
+      ],
+      "notes": [
+        "Need split, merger, special dividend, spinoff and terminal-settlement handling relevant to the held contracts.",
+        "If an adjustment cannot be modeled after entry, retain the position as unresolved P&L; do not remove it from the sample or turn it into cash.",
+        "OCC information memos/series reference can support adjustment validation, but public pages are not a substitute for the full historical quote dataset."
+      ],
+      "reference_url": "https://www.theocc.com/market-data/market-data-reports/series-and-trading-data/series-search"
+    },
+    "rates_dividends_and_costs": {
+      "required_for_fair_value_or_iv_recalculation": [
+        "rate_curve_as_of",
+        "rate_tenor_and_daycount",
+        "dividend_forecast_known_at",
+        "ex_dividend_date",
+        "cash_dividend_amount",
+        "exercise_style"
+      ],
+      "required_for_trading_pnl": [
+        "commission_schedule_or_declared_scenario",
+        "slippage_model",
+        "quote_side_fill_rule",
+        "settlement_cash_rule"
+      ],
+      "additional_for_delta_hedging": [
+        "time_aligned_underlying_hedge_quotes",
+        "historical_greeks_or_repricing_inputs",
+        "financing_rates",
+        "short_borrow_availability_and_cost",
+        "stock_dividends_and_adjustments"
+      ],
+      "notes": [
+        "Ask entry and bid exit already include the quoted spread; do not subtract the same spread a second time.",
+        "A missing borrow/financing series cannot be assumed free when evaluating stock hedges.",
+        "For American options, dividends and early-exercise treatment matter. A European Black-Scholes number must be labeled an approximation, not a verified fair price."
+      ]
+    },
+    "forecasts": {
+      "required_fields": [
+        "underlying_security_id",
+        "signal_datetime",
+        "information_cutoff",
+        "fit_cutoff",
+        "forecast_start",
+        "forecast_end",
+        "horizon_sessions",
+        "target_definition",
+        "forecast_units",
+        "model_version"
+      ],
+      "notes": [
+        "Keep log-volatility expansion distinct from arithmetic expected variance and from expected option payoff.",
+        "Matured historical prediction errors may be used for past-only calibration; future errors and future option exits must never enter current selection.",
+        "A 20-trading-session stock forecast is not automatically comparable to any 30-calendar-day option IV; align dates and annualization conventions."
+      ]
+    }
+  },
+  "validation_gates": [
+    "Actual authorized sample read succeeds; schema/catalog discovery alone does not pass the entitlement gate.",
+    "Historical date coverage includes every planned entry, holding period and exit; report missing records by date, underlying and original rank.",
+    "Contract identities and effective-dated mapping are unique; conflicting duplicate records fail rather than arbitrarily choosing one.",
+    "Prices are finite and units/currencies documented; require bid>=0, ask>=bid, and positive ask for entry. Observed zero bid is not missing.",
+    "Same call/put underlying, strike, expiry, settlement convention and compatible standard deliverable for a straddle pair.",
+    "Only information available by decision time drives eligibility and ranking. Future exit availability cannot select the entry contract.",
+    "No current-IV backfill into historical dates; no ticker-survivor-only universe; no forward-fill over missing prices or delistings.",
+    "Missing entry can leave a cash slot; missing exit after entry remains an open unresolved outcome, not a zero return.",
+    "Unchanged-model and price-only controls use the same dated option-eligible universe and cost conventions.",
+    "Preserve source manifest, acquisition time, vendor correction/version information and file hashes without storing credentials."
+  ],
+  "what_is_possible_now": [
+    "Validate existing stock forecasts and implement strict adapters, timestamp checks and contract-selection logic.",
+    "Prepare chronological calibration, price-comparison and portfolio-accounting code and test it using explicitly synthetic fixtures.",
+    "Report historical stock-volatility event frequency and hypothetical payoff sensitivity with clear labels."
+  ],
+  "what_cannot_be_claimed_now": [
+    "Measured historical option trading returns, option win rate or a profitable undervaluation strategy.",
+    "Today's option fair-value discount or an executable trade recommendation without dated option quotes.",
+    "The existing 54% volatility event frequency as an option profit probability."
+  ],
+  "memory_and_storage": {
+    "layout": "Immutable source snapshots; monthly/date-partitioned Parquet; project only required columns.",
+    "processing": "Stream bounded row batches and one date/cohort at a time; do not load a full multi-year option chain into RAM.",
+    "initial_scope": "Small, fixed, licensed pilot universe and dates sufficient to validate mapping and accounting before broad historical downloads.",
+    "cache_policy": "Checkpoint successful fetches and validation; preserve failed-access status without repeated denied queries."
+  }
+}
